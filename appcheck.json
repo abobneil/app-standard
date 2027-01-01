@@ -1,0 +1,7 @@
+{
+  "kind": "cli",
+  "checks": [
+    { "name": "help", "run": ["bin/appcheck", "--help"], "maxMs": 30, "maxMb": 5 }
+  ],
+  "files": [{ "path": "bin/appcheck", "maxMb": 1, "selfContained": true }]
+}

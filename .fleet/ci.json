@@ -1,0 +1,9 @@
+{
+  "jobs": {
+    "check": {
+      "on": ["pull_request", "main"],
+      "run": ["./build.sh test", "./build.sh", "bin/appcheck"],
+      "timeoutMinutes": 10
+    }
+  }
+}
