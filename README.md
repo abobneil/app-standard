@@ -20,15 +20,15 @@ Add the text of `templates/global.md` to the personal instructions of each agent
 1. An agent's personal instructions, on each machine that has them.
 2. `AGENTS.md` in the repository, which goes wherever the repository goes.
 3. `appcheck` as a required check, which no agent or person can skip by accident.
-4. `appcheck repos`, which lists the repositories that have neither. It fails when one of them was started after the standard, so it can run every day.
+4. `appcheck repos`, which lists every repository and what it lacks. It fails when one that was started after the standard lacks the rules or the limits, so it can run every day. Give a repository without an app the GitHub topic `no-app`.
 
 ## Use it in CI
 
 Each [release](https://github.com/abobneil/app-standard/releases) holds the built file. Pin its checksum:
 
 ```sh
-curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.3.0/appcheck
-echo "be628ba4a97015b4dd546ac594ffba8636e03c8e297fe883f51b4c9becd4160c  appcheck" | sha256sum --check && chmod +x appcheck
+curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.4.0/appcheck
+echo "940b361c9c447fa180dc436f4045420e066c396b0bb8b09d975a13ab4d8ffd8b  appcheck" | sha256sum --check && chmod +x appcheck
 ./appcheck --base origin/main
 ```
 

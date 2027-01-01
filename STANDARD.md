@@ -11,7 +11,7 @@ This applies to every app: new or existing, in any repository, on any machine, w
 | `web`: web app | 1 s on a first visit, 200 ms after that | In the next frame, 50 ms at most | One server file or one container |
 | `service`: background service | 1 s to its first answer | | One file or one container |
 
-- Measure the release build, 20 launches or more. The 95th percentile counts.
+- Measure the release build, 20 launches or more. The 95th percentile counts. A server is launched 5 times, and the slowest counts.
 - Slow work may take longer, but the app shows at once that it started.
 - Every app has a memory limit too, set from its first measured release.
 

@@ -1,7 +1,7 @@
 # appcheck: measures an app against STANDARD.md. Standard library only.
 [package]
 name = "appcheck"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 publish = false
 
