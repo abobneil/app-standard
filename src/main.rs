@@ -24,6 +24,8 @@ appcheck.json:
    \"checks\": [{\"name\": \"help\", \"run\": [\"bin/app\", \"--help\"], \"maxMs\": 30, \"maxMb\": 10},
               {\"name\": \"server\", \"run\": [\"bin/server\", \"--port\", \"{port}\"], \"ready\": \"/\", \"maxMs\": 1000, \"maxMb\": 50}],
    \"files\": [{\"path\": \"bin/app\", \"maxMb\": 5, \"selfContained\": true}]}
+  window: true when the app is ready once a window shows something and answers (Windows only). A text instead of true names
+  the window by its title or class, or a part inside it by its class.
   env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
 
@@ -230,8 +232,11 @@ fn init(kind: &str) -> Res<bool> {
     if Path::new(FILE).exists() {
         println!("{FILE} is already here.");
     } else {
-        let ready = if matches!(kind, "web" | "service") { ", \"ready\": \"/\"" } else { "" };
-        let run = if ready.is_empty() { "\"bin/app\", \"--help\"" } else { "\"bin/app\", \"--port\", \"{port}\"" };
+        let (run, ready) = match kind {
+            "web" | "service" => (r#""bin/app", "--port", "{port}""#, r#", "ready": "/""#),
+            "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "window": true"#),
+            _ => (r#""bin/app", "--help""#, ""),
+        };
         write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{ready}, \"maxMs\": {ms}, \"maxMb\": 50 }}\n  ]\n}}\n"))?;
         println!("Next: put this app's real command in {FILE}.");
     }

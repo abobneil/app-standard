@@ -7,7 +7,7 @@ description: The owner's standard for how every app is built (instant start, one
 
 Read `STANDARD.md` first. On the fleet it is `/BigData/fleet/projects/app-standard/STANDARD.md`. Elsewhere it is https://github.com/abobneil/app-standard/blob/main/STANDARD.md. Follow it, and don't copy its text into projects.
 
-`appcheck` is at `/BigData/fleet/tools/appcheck/bin/appcheck` on the fleet. Elsewhere, clone the repository and run `./build.sh`. It runs on 64-bit Linux. On another system, follow the standard by hand and say in the pull request what was not measured.
+`appcheck` is at `/BigData/fleet/tools/appcheck/bin/appcheck` on the fleet. Elsewhere, take `appcheck` (64-bit Linux) or `appcheck.exe` (Windows) from https://github.com/abobneil/app-standard/releases. On another system, follow the standard by hand and say in the pull request what was not measured.
 
 ## New app
 
@@ -28,4 +28,11 @@ Do this when the owner asks for it, or as its own pull request. Run `appcheck in
 
 Never raise a limit, drop a check or change what it measures. If a limit is truly wrong, tell the owner why and let them merge it.
 
-What `appcheck` can't measure yet: how fast a window appears, and how fast a click gets a response. For a desktop or web app, measure those by hand and put the numbers in the pull request.
+## Windows apps
+
+- Give a desktop app a check with `"window": true`, so it is measured until its first window shows something and answers. If the real content comes later, such as a web page inside the window, add a second check that names that part: `"window": "<its window class>"`.
+- It needs a signed-in desktop. Fleet's Windows machines and GitHub's have one.
+- It starts the real app and ends it by force, up to 16 times for each check. Run it in a test machine, not where the owner's own copy and data are.
+- Memory on Windows is what all of the app's processes asked for together. Don't compare it with a number from Linux.
+
+What `appcheck` can't measure yet: how fast a window appears on Linux, and how fast a click gets a response anywhere. Measure those by hand and put the numbers in the pull request.

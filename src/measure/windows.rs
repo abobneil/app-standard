@@ -126,10 +126,10 @@ impl App {
         self.ask(IDS, &mut ids);
         let ids = &ids.ids[..(ids.listed as usize).min(256)];
         Ok(windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).any(|top| {
-            let Some(name) = which.str() else { return drawn(top, top) && answers(top) };
+            let Some(name) = which.str() else { return answers(top) && drawn(top, top) };
             let part = if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { Some(top) }
                 else { windows(Some(top)).into_iter().find(|w| unsafe { IsWindowVisible(*w) } != 0 && text(*w, GetClassNameW) == name) };
-            part.is_some_and(|part| drawn(top, part) && answers(top))
+            part.is_some_and(|part| answers(top) && drawn(top, part))
         }))
     }
 }
@@ -182,7 +182,7 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
     String::from_utf16_lossy(&t[..n.max(0) as usize])
 }
 
-/// Its thread takes messages, so a click or a key gets an answer.
+/// Its thread takes messages, so a click or a key gets an answer. Asked before `drawn`, which waits for that thread.
 fn answers(window: Handle) -> bool {
     const IF_NOT_HUNG: u32 = 2;
     unsafe { SendMessageTimeoutW(window, 0, 0, 0, IF_NOT_HUNG, 100, &mut 0) != 0 }
@@ -270,6 +270,8 @@ mod tests {
         assert!(!ready("drawn", r#""Other""#));
         assert!(!ready("drawn", r#""Button""#));
         assert!(!ready("empty", "true"));
+        let began = Instant::now();
         assert!(!ready("stuck", "true"));
+        assert!(began.elapsed() < Duration::from_secs(10), "a stuck app held this up");
     }
 }

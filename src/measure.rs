@@ -161,8 +161,8 @@ fn windows_program(f: &File, head: &[u8], path: &str) -> Option<bool> {
 fn part_of_windows(dll: &str) -> bool {
     // Microsoft's C++ libraries: many machines have them in the system folder, and a new one does not.
     if ["vcruntime", "msvcp1", "msvcr1", "concrt", "vcomp", "mfc"].iter().any(|p| dll.starts_with(p)) { return false; }
-    // Windows resolves api-ms-win-… names itself. Away from Windows there is no folder to look in.
-    dll.starts_with("api-ms-win-") || !cfg!(windows) || std::env::var_os("SystemRoot").is_some_and(|r| Path::new(&r).join("System32").join(dll).exists())
+    // Windows resolves api-ms-… and ext-ms-… names itself. Away from Windows there is no folder to look in.
+    dll.starts_with("api-ms-") || dll.starts_with("ext-ms-") || !cfg!(windows) || std::env::var_os("SystemRoot").is_some_and(|r| Path::new(&r).join("System32").join(dll).exists())
 }
 
 #[cfg(test)]

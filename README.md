@@ -9,7 +9,7 @@ How every app of mine is built, and the tool that checks it.
 
 ## Build
 
-`./build.sh` makes `bin/appcheck`, one file for 64-bit Linux. It needs Rust with the `x86_64-unknown-linux-musl` target and nothing else. `./build.sh test` runs the tests.
+`./build.sh` makes `bin/appcheck`, one file for 64-bit Linux. It needs Rust with the `x86_64-unknown-linux-musl` target and nothing else. In Git Bash on Windows it makes `bin/appcheck.exe`, with Rust for `x86_64-pc-windows-msvc`. `./build.sh test` runs the tests.
 
 ## Set up a machine
 
