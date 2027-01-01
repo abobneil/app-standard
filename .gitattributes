@@ -1,0 +1,2 @@
+# The rules in templates/ are built into appcheck, and must be the same on every system.
+* text=auto eol=lf

@@ -1,6 +1,8 @@
 //! Linux: a process group of its own, and the kernel's own account of time and memory.
 use crate::json::J;
-use crate::measure::{GIVE_UP, Measured, command_line};
+use crate::measure::{GIVE_UP, Measured, command_line, number};
+use std::fs::File;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -92,4 +94,14 @@ impl Drop for App {
         end_group(); // and what it left running
         let _ = self.0.wait();
     }
+}
+
+/// An ELF file that names no loader needs nothing else to start. Its start says so. Not read whole: Linux counts the
+/// memory this process holds toward the programs it starts.
+pub fn self_contained(f: File) -> bool {
+    let mut b = Vec::new();
+    if f.take(65_536).read_to_end(&mut b).is_err() || !b.starts_with(b"\x7fELF\x02\x01") { return false; }
+    let (Some(table), Some(size), Some(count)) = (number(&b, 32, 8), number(&b, 54, 2), number(&b, 56, 2)) else { return false };
+    const INTERP: usize = 3;
+    (0..count).all(|i| number(&b, table + i * size, 4).is_some_and(|kind| kind != INTERP))
 }

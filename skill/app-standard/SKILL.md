@@ -30,7 +30,8 @@ Never raise a limit, drop a check or change what it measures. If a limit is trul
 
 ## Windows apps
 
-- Give a desktop app a check with `"window": true`, so it is measured until its first window shows something and answers. If the real content comes later, such as a web page inside the window, add a second check that names that part: `"window": "<its window class>"`.
+- Give a desktop app a check with `"window": "<title of its main window>"`, so it is measured until that window shows something and answers. `true` takes any window, and then a splash screen or the app's own error message counts too.
+- If the real content comes later, such as a web page inside the window, or the app draws its own title bar, add a second check that names the part with the content by its window class. WPF's class names change with every start, so use titles there.
 - It needs a signed-in desktop. Fleet's Windows machines and GitHub's have one.
 - It starts the real app and ends it by force, up to 16 times for each check. Run it in a test machine, not where the owner's own copy and data are.
 - Memory on Windows is what all of the app's processes asked for together. Don't compare it with a number from Linux.

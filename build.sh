@@ -3,9 +3,8 @@
 # `build.sh test` runs its tests instead. Needs Rust with the target below: cargo on PATH, or the folder in RUST_HOME.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
-case "$(uname -s)" in MINGW* | MSYS*) target=x86_64-pc-windows-msvc exe=.exe ;; *) target=x86_64-unknown-linux-musl exe= ;; esac
+case "$(uname -s)" in MINGW* | MSYS*) target=x86_64-pc-windows-msvc exe=.exe tmp=/tmp ;; *) target=x86_64-unknown-linux-musl exe= tmp=/var/tmp ;; esac
 for r in "${RUST_HOME:-}" /BigData/fleet/tools/rust; do [ -n "$r" ] && [ -x "$r/bin/cargo" ] && { PATH=$r/bin:$PATH; break; }; done
-[ -n "$exe" ] && tmp=/tmp || tmp=/var/tmp
 work=$(mktemp -d "${TMPDIR:-$tmp}/appcheck.XXXXXX"); trap 'rm -rf "$work"' EXIT
 export CARGO_TARGET_DIR=$work CARGO_HOME=$work/home CARGO_BUILD_TARGET=$target # not ~/.cargo: a rustup there would bring its own compiler
 if [ "${1:-}" = test ]; then cargo test --locked --quiet && cargo clippy --locked --quiet --all-targets -- -D warnings; exit; fi

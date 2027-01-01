@@ -22,7 +22,9 @@ jobs:
       - run: ./build.sh test
       - run: ./build.sh
       - run: bin/appcheck
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Only what is on main, so that nobody can release a stranger's build by mistake.
+      - if: github.event_name == 'push'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appcheck
           path: bin/appcheck.exe

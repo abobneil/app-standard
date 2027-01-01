@@ -1,9 +1,8 @@
 //! Starts an app again and again, and takes the 95th percentile of the time and the most memory it held.
 use crate::json::J;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -11,6 +10,7 @@ use std::time::{Duration, Instant};
 #[cfg_attr(windows, path = "measure/windows.rs")]
 mod system;
 use system::App;
+pub use system::self_contained;
 
 const LAUNCHES: usize = 20;
 /// A server or a window starts slower, so it is started fewer times.
@@ -80,8 +80,8 @@ fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App) -> Resul
     let mut app = App::start(words, env)?;
     loop {
         if ready(&app)? { return Ok(Measured { ms: began.elapsed().as_secs_f64() * 1000.0, mb: app.mb() }); }
-        if let Some(how) = app.ended() { return Err(format!("it ended before it was ready ({how})")); }
         if began.elapsed() > GIVE_UP { return Err(format!("{missing} within {} s", GIVE_UP.as_secs())); }
+        if let Some(how) = app.ended() { return Err(format!("it ended before it was ready ({how})")); }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
@@ -89,80 +89,25 @@ fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App) -> Resul
 /// A page counts as ready when it answers and the answer isn't an error.
 fn answers(port: u16, path: &str) -> bool {
     // Windows keeps trying a closed port for 2 seconds, which would count as the app's time.
-    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(50)) else { return false };
+    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(10)) else { return false };
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
     let mut head = [0; 12];
     s.read_exact(&mut head).is_ok() && matches!(head[9], b'2' | b'3')
 }
 
-/// A file as it is named in appcheck.json, which leaves out the .exe of Windows.
+/// A file as it is named in appcheck.json, where a program's name needs no .exe. That one is started, so it comes first.
 pub fn find(path: &str) -> Option<(File, u64)> {
-    [path, &format!("{path}{}", std::env::consts::EXE_SUFFIX)].iter().find_map(|p| {
+    [&format!("{path}{}", std::env::consts::EXE_SUFFIX), path].iter().find_map(|p| {
         let f = File::open(p).ok()?;
         let m = f.metadata().ok().filter(|m| m.is_file())?;
         Some((f, m.len()))
     })
 }
 
-/// Whether a program starts on a machine that has nothing but its operating system. Not read whole: Linux counts the
-/// memory this process holds toward the programs it starts.
-pub fn self_contained(f: &File, path: &str) -> bool {
-    let mut head = Vec::new();
-    if f.take(65_536).read_to_end(&mut head).is_err() { return false; }
-    if head.starts_with(b"MZ") { windows_program(f, &head, path).unwrap_or(false) } else { linux_program(&head) }
-}
-
+/// The number in `len` bytes, lowest first, as program files hold them.
 fn number(b: &[u8], at: usize, len: usize) -> Option<usize> {
     b.get(at..at.checked_add(len)?).map(|s| s.iter().rev().fold(0, |n, x| n << 8 | *x as usize))
-}
-
-/// An ELF file that names no loader needs nothing else to start.
-fn linux_program(b: &[u8]) -> bool {
-    if !b.starts_with(b"\x7fELF\x02\x01") { return false; }
-    let (Some(table), Some(size), Some(count)) = (number(b, 32, 8), number(b, 54, 2), number(b, 56, 2)) else { return false };
-    const INTERP: usize = 3;
-    (0..count).all(|i| number(b, table + i * size, 4).is_some_and(|kind| kind != INTERP))
-}
-
-/// A PE file needs nothing else when every DLL it names is part of Windows, and it is no .NET program without its .NET.
-fn windows_program(f: &File, head: &[u8], path: &str) -> Option<bool> {
-    let pe = number(head, 0x3c, 4)?;
-    if head.get(pe..pe + 4)? != b"PE\0\0" { return None; }
-    let (sections, options) = (number(head, pe + 6, 2)?, pe + 24);
-    let folders = options + if number(head, options, 2)? == 0x20b { 112 } else { 96 };
-    let table = options + number(head, pe + 20, 2)?;
-    let address = |folder: usize| if folder < number(head, folders - 4, 4)? { number(head, folders + folder * 8, 4) } else { Some(0) };
-    // Addresses are those in memory. The section that holds one says where it is in the file.
-    let read = |address: usize| (0..sections).find_map(|i| {
-        let at = table + i * 40;
-        let inside = address.checked_sub(number(head, at + 12, 4)?)?;
-        if inside >= number(head, at + 16, 4)? { return None; }
-        let mut b = Vec::new();
-        (&*f).seek(SeekFrom::Start((number(head, at + 20, 4)? + inside) as u64)).ok()?;
-        f.take(64).read_to_end(&mut b).ok()?;
-        Some(b)
-    });
-    const DOTNET: usize = 14;
-    if address(DOTNET)? != 0 || Path::new(path).with_extension("runtimeconfig.json").exists() { return Some(false); }
-    for (folder, size, name) in [(1, 20, 12), (13, 32, 4)] { // DLLs loaded at the start, and those loaded when first used
-        let mut at = address(folder)?;
-        while at != 0 {
-            let dll = number(&read(at)?, name, 4)?;
-            if dll == 0 { break; }
-            let dll = read(dll)?;
-            if !part_of_windows(&String::from_utf8_lossy(dll.split(|b| *b == 0).next()?).to_lowercase()) { return Some(false); }
-            at += size;
-        }
-    }
-    Some(true)
-}
-
-fn part_of_windows(dll: &str) -> bool {
-    // Microsoft's C++ libraries: many machines have them in the system folder, and a new one does not.
-    if ["vcruntime", "msvcp1", "msvcr1", "concrt", "vcomp", "mfc"].iter().any(|p| dll.starts_with(p)) { return false; }
-    // Windows resolves api-ms-… and ext-ms-… names itself. Away from Windows there is no folder to look in.
-    dll.starts_with("api-ms-") || dll.starts_with("ext-ms-") || !cfg!(windows) || std::env::var_os("SystemRoot").is_some_and(|r| Path::new(&r).join("System32").join(dll).exists())
 }
 
 #[cfg(test)]
@@ -238,17 +183,14 @@ mod tests {
         assert_eq!(percentile(&mut [1.0, 5.0, 2.0]), 5.0);
     }
 
-    fn alone(path: &str) -> bool { self_contained(&File::open(path).unwrap(), path) }
-
     #[test]
     fn this_file_is_self_contained_and_a_script_is_not() {
+        let alone = |path: &str| self_contained(File::open(path).unwrap());
         assert!(alone(std::env::current_exe().unwrap().to_str().unwrap()));
         assert!(!alone("build.sh"));
-        assert!(!linux_program(b"\x7fELF\x02\x01"));
         #[cfg(unix)]
         assert!(!alone("/usr/bin/env"));
         #[cfg(windows)]
         assert!(alone(r"C:\Windows\System32\cmd.exe") && !alone(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe"));
-        assert!(part_of_windows("api-ms-win-crt-heap-l1-1-0.dll") && !part_of_windows("vcruntime140.dll"));
     }
 }

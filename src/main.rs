@@ -72,6 +72,10 @@ fn load() -> Res<J> {
         for key in ["maxMs", "maxMb"] {
             if c.get(key).num().is_none_or(|n| n <= 0.0) { return Err(format!("{FILE}: check {} needs {key}", c.get("name"))); }
         }
+        let window = c.get("window");
+        if !window.none() && (*window != J::Bool(true) && window.str().is_none_or(str::is_empty) || !c.get("ready").none()) {
+            return Err(format!("{FILE}: check {}: window is true or a text, and not together with ready", c.get("name")));
+        }
         if c.get("run").items().is_empty() || c.get("run").items().iter().any(|a| a.str().is_none()) { return Err(format!("{FILE}: check {} needs run, a list of words", c.get("name"))); }
     }
     for f in j.get("files").items() {
@@ -120,7 +124,7 @@ fn files(j: &J) -> Vec<String> {
         let Some((file, size)) = measure::find(&path) else { bad.push(format!("{path} is missing")); continue };
         let mb = size as f64 / 1_048_576.0;
         let max = limit(f, "maxMb");
-        let alone = !f.get("selfContained").truthy() || measure::self_contained(&file, &path);
+        let alone = !f.get("selfContained").truthy() || measure::self_contained(file);
         println!("{} {path}: {mb:.1} MB of {max}{}", if mb <= max && alone { "ok  " } else { "OVER" }, if alone { "" } else { ", and it needs other files to start" });
         if mb > max { bad.push(format!("{path} is over its size limit")); }
         if !alone { bad.push(format!("{path} is not self-contained")); }

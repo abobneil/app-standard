@@ -1,11 +1,16 @@
 //! Windows: a job object of its own, which counts time and memory for everything in it and ends it all together.
 use crate::json::J;
-use crate::measure::{GIVE_UP, Measured, command_line};
+use crate::measure::{GIVE_UP, Measured, command_line, number};
 use std::ffi::c_void;
+use std::fs::File;
+use std::io::Read;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::process::Child;
 use std::ptr::{null, null_mut};
+use std::sync::Arc;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 type Handle = *mut c_void;
@@ -46,7 +51,9 @@ unsafe extern "system" {
 }
 #[link(name = "user32", kind = "raw-dylib")]
 unsafe extern "system" {
-    fn SetProcessDpiAwarenessContext(context: isize) -> i32;
+    fn GetWindowDpiAwarenessContext(window: Handle) -> Handle;
+    fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
+    fn MonitorFromWindow(window: Handle, otherwise: u32) -> Handle;
     fn EnumWindows(each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
     fn EnumChildWindows(parent: Handle, each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
     fn GetWindowThreadProcessId(window: Handle, process: *mut u32) -> u32;
@@ -74,14 +81,14 @@ unsafe extern "system" {
 }
 
 /// The app and everything it starts. Ends with this value, and also when appcheck itself is ended.
-pub struct App { child: Child, job: OwnedHandle }
+pub struct App { child: Child, job: Arc<OwnedHandle>, _done: Sender<()> }
 
 impl App {
     pub fn start(words: &[String], env: &J) -> Result<App, String> {
         let failed = |e: std::io::Error| format!("cannot start {}: {e}", words[0]);
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() { return Err(failed(std::io::Error::last_os_error())); }
-        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let job = Arc::new(unsafe { OwnedHandle::from_raw_handle(job) });
         let limits = Limits { flags: KILL_ON_CLOSE, ..Default::default() };
         if unsafe { SetInformationJobObject(job.as_raw_handle(), LIMITS, (&raw const limits).cast(), size_of::<Limits>() as u32) } == 0 { return Err(failed(std::io::Error::last_os_error())); }
         // Held still until it is in the job, so that nothing it starts can be missed.
@@ -92,7 +99,11 @@ impl App {
             return Err(failed(e));
         }
         unsafe { NtResumeProcess(child.as_raw_handle()); }
-        Ok(App { child, job })
+        // A window that stops answering while it is looked at holds up the one who looks, until its app is gone.
+        let (_done, over) = channel();
+        let late = job.clone();
+        std::thread::spawn(move || if over.recv_timeout(GIVE_UP) == Err(RecvTimeoutError::Timeout) { unsafe { TerminateJobObject(late.as_raw_handle(), 1); } });
+        Ok(App { child, job, _done })
     }
 
     /// Waits for it to end: what it took, and the code it ended with. None when it didn't end in time.
@@ -121,15 +132,14 @@ impl App {
     /// True once one of its windows is on the screen with something drawn in it, and answers. `which` is the title of a
     /// window, the class of a window or of a part inside one, or true for any window.
     pub fn shows(&self, which: &J) -> Result<bool, String> {
-        unsafe { SetProcessDpiAwarenessContext(-4); } // real pixels on every screen
         let mut ids = Ids { assigned: 0, listed: 0, ids: [0; 256] };
         self.ask(IDS, &mut ids);
         let ids = &ids.ids[..(ids.listed as usize).min(256)];
         Ok(windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).any(|top| {
             let Some(name) = which.str() else { return answers(top) && drawn(top, top) };
-            let part = if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { Some(top) }
-                else { windows(Some(top)).into_iter().find(|w| unsafe { IsWindowVisible(*w) } != 0 && text(*w, GetClassNameW) == name) };
-            part.is_some_and(|part| answers(top) && drawn(top, part))
+            if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { return answers(top) && drawn(top, top); }
+            let mut parts = windows(Some(top)).into_iter().filter(|w| unsafe { IsWindowVisible(*w) } != 0 && text(*w, GetClassNameW) == name);
+            parts.any(|part| answers(top) && answers(part) && drawn(top, part))
         }))
     }
 }
@@ -167,12 +177,12 @@ fn owner(window: Handle) -> usize {
     id as usize
 }
 
-/// Visible, not minimized, and not hidden by Windows itself ("cloaked").
+/// Visible, inside a screen, not minimized, and not hidden by Windows itself ("cloaked").
 fn on_screen(window: Handle) -> bool {
     const CLOAKED: u32 = 14;
     let mut cloaked = 0;
     unsafe { DwmGetWindowAttribute(window, CLOAKED, &mut cloaked, 4); }
-    cloaked == 0 && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 }
+    cloaked == 0 && unsafe { IsWindowVisible(window) != 0 && IsIconic(window) == 0 && !MonitorFromWindow(window, 0).is_null() }
 }
 
 /// Both ways to read a text leave the app alone, so a busy one can't hold this up.
@@ -191,6 +201,7 @@ fn answers(window: Handle) -> bool {
 /// More than one color inside `part`, as Windows shows the window `top`. An empty window has one.
 fn drawn(top: Handle, part: Handle) -> bool {
     const AS_SHOWN: u32 = 2;
+    unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(top)); } // sizes as the app itself knows them
     let (mut all, mut size, mut at) = (Rect::default(), Rect::default(), Rect::default());
     if unsafe { GetWindowRect(top, &mut all) == 0 || GetClientRect(part, &mut size) == 0 || ClientToScreen(part, &mut at) == 0 } { return false; }
     let (width, height) = (all.right - all.left, all.bottom - all.top);
@@ -220,6 +231,55 @@ fn drawn(top: Handle, part: Handle) -> bool {
     }
 }
 
+/// A program needs nothing else when every DLL it names is part of Windows, and it is no .NET program without its .NET.
+pub fn self_contained(mut f: File) -> bool {
+    let mut b = Vec::new();
+    f.read_to_end(&mut b).is_ok() && alone(&b).unwrap_or(false)
+}
+
+fn alone(b: &[u8]) -> Option<bool> {
+    let n = |at, len| number(b, at, len);
+    let pe = n(0x3c, 4)?;
+    if !b.starts_with(b"MZ") || b.get(pe..pe + 4)? != b"PE\0\0" { return None; }
+    let (sections, options) = (n(pe + 6, 2)?, pe + 24);
+    let folders = options + if n(options, 2)? == 0x20b { 112 } else { 96 };
+    let table = options + n(pe + 20, 2)?;
+    let address = |folder: usize| if folder < n(folders - 4, 4)? { n(folders + folder * 8, 4) } else { Some(0) };
+    // Addresses are those in memory. The section that holds one says where it is in the file.
+    let place = |address: usize| (0..sections).map(|i| table + i * 40).find_map(|s| {
+        let inside = address.checked_sub(n(s + 12, 4)?)?;
+        (inside < n(s + 16, 4)?).then_some(n(s + 20, 4)? + inside)
+    });
+    const DOTNET: usize = 14;
+    if address(DOTNET)? != 0 || (holds(b, &DOTNET_LAUNCHER) && !holds(b, b"DotNetRuntimeInfo")) { return Some(false); }
+    for (folder, size, name) in [(1, 20, 12), (13, 32, 4)] { // DLLs loaded at the start, and those loaded when first used
+        let mut at = address(folder)?;
+        while at != 0 {
+            let dll = n(place(at)? + name, 4)?;
+            if dll == 0 { break; }
+            let dll = b.get(place(dll)?..)?.split(|b| *b == 0).next()?;
+            if !part_of_windows(&String::from_utf8_lossy(dll).to_lowercase()) { return Some(false); }
+            at += size;
+        }
+    }
+    Some(true)
+}
+
+/// In every launcher that .NET makes. One with .NET itself inside also exports DotNetRuntimeInfo.
+const DOTNET_LAUNCHER: [u8; 32] = [
+    0x8b, 0x12, 0x02, 0xb9, 0x6a, 0x61, 0x20, 0x38, 0x72, 0x7b, 0x93, 0x02, 0x14, 0xd7, 0xa0, 0x32,
+    0x13, 0xf5, 0xb9, 0xe6, 0xef, 0xae, 0x33, 0x18, 0xee, 0x3b, 0x2d, 0xce, 0x24, 0xb3, 0x6a, 0xae,
+];
+
+fn holds(b: &[u8], part: &[u8]) -> bool { b.windows(part.len()).any(|w| w == part) }
+
+fn part_of_windows(dll: &str) -> bool {
+    // Microsoft's C++ libraries: many machines have them in the system folder, and a new one does not.
+    if ["vcruntime", "vccorlib", "vcomp", "vcamp", "msvcp1", "msvcr1", "concrt", "mfc", "ucrtbased"].iter().any(|p| dll.starts_with(p)) { return false; }
+    // Windows resolves api-ms-… and ext-ms-… names itself.
+    dll.starts_with("api-ms-") || dll.starts_with("ext-ms-") || std::env::var_os("SystemRoot").is_some_and(|r| Path::new(&r).join("System32").join(dll).exists())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,6 +289,15 @@ mod tests {
         fn CreateWindowExW(more: u32, class: *const u16, text: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, app: Handle, data: Handle) -> Handle;
         fn GetMessageW(message: *mut [usize; 6], window: Handle, first: u32, last: u32) -> i32;
         fn DispatchMessageW(message: *const [usize; 6]) -> isize;
+        fn DefWindowProcW(window: Handle, message: u32, w: usize, l: isize) -> isize;
+        fn SetWindowLongPtrW(window: Handle, what: i32, value: isize) -> isize;
+    }
+
+    /// Answers when it is asked, and hangs when it has to draw.
+    extern "system" fn half(window: Handle, message: u32, w: usize, l: isize) -> isize {
+        const PRINT: [u32; 3] = [0xf, 0x317, 0x318];
+        if PRINT.contains(&message) { std::thread::sleep(Duration::from_secs(60)); }
+        unsafe { DefWindowProcW(window, message, w, l) }
     }
 
     /// Windows' own STATIC window shows its text, so without one it stays empty.
@@ -242,6 +311,7 @@ mod tests {
         let top = open("STATIC", if how == "drawn" { "Ready" } else { "" }, VISIBLE, null_mut());
         assert!(!top.is_null());
         if how == "part" { open("BUTTON", "Go", 0x5000_0000, top); }
+        if how == "half" { unsafe { SetWindowLongPtrW(top, -4, half as *const () as isize); } }
         let mut m = [0; 6];
         while unsafe { GetMessageW(&mut m, null_mut(), 0, 0) } > 0 {
             unsafe { DispatchMessageW(&m); }
@@ -270,8 +340,12 @@ mod tests {
         assert!(!ready("drawn", r#""Other""#));
         assert!(!ready("drawn", r#""Button""#));
         assert!(!ready("empty", "true"));
-        let began = Instant::now();
-        assert!(!ready("stuck", "true"));
-        assert!(began.elapsed() < Duration::from_secs(10), "a stuck app held this up");
+        for how in ["stuck", "half"] {
+            let began = Instant::now();
+            assert!(!ready(how, "true"));
+            assert!(began.elapsed() < Duration::from_secs(10), "a window that is {how} held this up");
+        }
+        assert!(part_of_windows("kernel32.dll") && part_of_windows("api-ms-win-crt-heap-l1-1-0.dll"));
+        assert!(!part_of_windows("vcruntime140.dll") && !part_of_windows("qt6core.dll"));
     }
 }
