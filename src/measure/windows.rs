@@ -44,6 +44,7 @@ unsafe extern "system" {
     fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
     fn TerminateJobObject(job: Handle, code: u32) -> i32;
     fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
+    fn OpenProcess(rights: u32, inherit: i32, id: u32) -> Handle;
 }
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -53,6 +54,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetWindowDpiAwarenessContext(window: Handle) -> Handle;
     fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
+    fn WaitForInputIdle(process: Handle, ms: u32) -> u32;
     fn MonitorFromWindow(window: Handle, otherwise: u32) -> Handle;
     fn EnumWindows(each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
     fn EnumChildWindows(parent: Handle, each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
@@ -129,17 +131,17 @@ impl App {
         limits.peak_job as f64 / 1_048_576.0
     }
 
-    /// True once one of its windows is on the screen with something drawn in it, and answers. `which` is the title of a
+    /// Since when one of its windows is on the screen with something drawn in it, and answers. `which` is the title of a
     /// window, the class of a window or of a part inside one, or true for any window.
-    pub fn shows(&self, which: &J) -> Result<bool, String> {
+    pub fn shows(&self, which: &J) -> Result<Option<Instant>, String> {
         let mut ids = Ids { assigned: 0, listed: 0, ids: [0; 256] };
         self.ask(IDS, &mut ids);
         let ids = &ids.ids[..(ids.listed as usize).min(256)];
-        Ok(windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).any(|top| {
-            let Some(name) = which.str() else { return answers(top) && drawn(top, top) };
-            if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { return answers(top) && drawn(top, top); }
+        Ok(windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).find_map(|top| {
+            let Some(name) = which.str() else { return ready(top, top) };
+            if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { return ready(top, top); }
             let mut parts = windows(Some(top)).into_iter().filter(|w| unsafe { IsWindowVisible(*w) } != 0 && text(*w, GetClassNameW) == name);
-            parts.any(|part| answers(top) && answers(part) && drawn(top, part))
+            parts.find_map(|part| ready(top, part))
         }))
     }
 }
@@ -192,7 +194,24 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
     String::from_utf16_lossy(&t[..n.max(0) as usize])
 }
 
-/// Its thread takes messages, so a click or a key gets an answer. Asked before `drawn`, which waits for that thread.
+/// Windows hands over a picture only one to three frames after it is asked for, and that wait isn't the app's. So an app
+/// that has done all it had to do is ready from then on, if the picture shows something. A busy one is ready with the picture.
+fn ready(top: Handle, part: Handle) -> Option<Instant> {
+    if !answers(top) || !answers(part) { return None; } // `drawn` waits for that thread
+    let idle = idle(top).then(Instant::now);
+    drawn(top, part).then(|| idle.unwrap_or_else(Instant::now))
+}
+
+/// Its app has drawn what it had to draw, and waits for a key or a click.
+fn idle(window: Handle) -> bool {
+    const ASK_AND_WAIT: u32 = 0x10_0400;
+    let process = unsafe { OpenProcess(ASK_AND_WAIT, 0, owner(window) as u32) };
+    if process.is_null() { return false; }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    unsafe { WaitForInputIdle(process.as_raw_handle(), 50) == 0 }
+}
+
+/// Its thread takes messages, so a click or a key gets an answer.
 fn answers(window: Handle) -> bool {
     const IF_NOT_HUNG: u32 = 2;
     unsafe { SendMessageTimeoutW(window, 0, 0, 0, IF_NOT_HUNG, 100, &mut 0) != 0 }
@@ -329,7 +348,7 @@ mod tests {
             let app = App::start(&words, &env).unwrap();
             let began = Instant::now();
             while began.elapsed() < Duration::from_secs(2) {
-                if app.shows(&which).unwrap() { return true; }
+                if app.shows(&which).unwrap().is_some() { return true; }
                 std::thread::sleep(Duration::from_millis(2));
             }
             false

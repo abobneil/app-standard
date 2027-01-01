@@ -71,15 +71,15 @@ fn command(words: &[String], env: &J, want: i32) -> Result<Measured, String> {
 fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let words: Vec<_> = words.iter().map(|w| w.replace("{port}", &port.to_string())).collect();
-    until(&words, env, &format!("no answer on port {port}"), |_| Ok(answers(port, path)))
+    until(&words, env, &format!("no answer on port {port}"), |_| Ok(answers(port, path).then(Instant::now)))
 }
 
 /// Starts an app that keeps running, and ends it when it is ready.
-fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App) -> Result<bool, String>) -> Result<Measured, String> {
+fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App) -> Result<Option<Instant>, String>) -> Result<Measured, String> {
     let began = Instant::now();
     let mut app = App::start(words, env)?;
     loop {
-        if ready(&app)? { return Ok(Measured { ms: began.elapsed().as_secs_f64() * 1000.0, mb: app.mb() }); }
+        if let Some(since) = ready(&app)? { return Ok(Measured { ms: (since - began).as_secs_f64() * 1000.0, mb: app.mb() }); }
         if began.elapsed() > GIVE_UP { return Err(format!("{missing} within {} s", GIVE_UP.as_secs())); }
         if let Some(how) = app.ended() { return Err(format!("it ended before it was ready ({how})")); }
         std::thread::sleep(Duration::from_millis(2));
