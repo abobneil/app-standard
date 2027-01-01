@@ -16,7 +16,8 @@ Usage:
                             than on the base (default: the base CI names, else origin/main)
   appcheck record           Measure it, and tighten the limits to today's numbers plus a quarter
   appcheck init <kind>      Add the standard to this repository. Kinds: cli, desktop, web, service
-  appcheck repos            Every GitHub repository you own, and which ones follow the standard (needs gh)
+  appcheck repos            Every GitHub repository you own, and which ones follow the standard (needs gh). Fails when one
+                            started since January 1, 2027 doesn't
 
 appcheck.json:
   {\"kind\": \"cli\",
