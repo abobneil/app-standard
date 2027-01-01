@@ -23,7 +23,7 @@ appcheck.json:
    \"checks\": [{\"name\": \"help\", \"run\": [\"bin/app\", \"--help\"], \"maxMs\": 30, \"maxMb\": 10},
               {\"name\": \"server\", \"run\": [\"bin/server\", \"--port\", \"{port}\"], \"ready\": \"/\", \"maxMs\": 1000, \"maxMb\": 50}],
    \"files\": [{\"path\": \"bin/app\", \"maxMb\": 5, \"selfContained\": true}]}
-  exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
+  env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
 
 type Res<T> = Result<T, String>;
@@ -143,7 +143,7 @@ fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
 fn looser(before: &J, now: &J) -> Vec<String> {
     let mut bad = Vec::new();
     if before.get("kind") != now.get("kind") { bad.push("kind changed".into()); }
-    for (list, id, same) in [("checks", "name", &["run", "exit", "ready"][..]), ("files", "path", &["selfContained"][..])] {
+    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready"][..]), ("files", "path", &["selfContained"][..])] {
         for b in before.get(list).items() {
             let what = b.get(id);
             let Some(n) = now.get(list).items().iter().find(|n| n.get(id) == what) else { bad.push(format!("{what} was removed")); continue };

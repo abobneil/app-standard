@@ -23,6 +23,9 @@ impl J {
     pub fn items(&self) -> &[J] {
         if let J::Arr(a) = self { a } else { &[] }
     }
+    pub fn pairs(&self) -> &[(String, J)] {
+        if let J::Obj(o) = self { o } else { &[] }
+    }
     pub fn str(&self) -> Option<&str> {
         if let J::Str(s) = self { Some(s) } else { None }
     }

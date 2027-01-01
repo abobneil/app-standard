@@ -20,7 +20,7 @@ pub fn check(c: &J) -> Result<Measured, String> {
     let words: Vec<String> = c.get("run").items().iter().map(J::to_string).collect();
     let max = c.get("maxMs").num().unwrap_or(0.0);
     let ready = c.get("ready").str();
-    let once = || match ready { Some(path) => server(&words, path), None => command(&words, c.get("exit").num().unwrap_or(0.0) as i32) };
+    let once = || match ready { Some(path) => server(&words, c.get("env"), path), None => command(&words, c.get("env"), c.get("exit").num().unwrap_or(0.0) as i32) };
     let fail = |e: String| format!("{name}: {e}");
     once().map_err(fail)?; // the first start fills the disk cache
     let mut best = Measured { ms: f64::INFINITY, mb: 0.0 };
@@ -42,9 +42,10 @@ fn percentile(all: &mut [f64]) -> f64 {
     all[(all.len() * 95).div_ceil(100) - 1]
 }
 
-fn start(words: &[String], group: bool) -> Result<Child, String> {
+fn start(words: &[String], env: &J, group: bool) -> Result<Child, String> {
     let mut c = Command::new(&words[0]);
     c.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    c.envs(env.pairs().iter().map(|(k, v)| (k, v.to_string())));
     if group { c.process_group(0); }
     c.spawn().map_err(|e| format!("cannot start {}: {e}", words[0]))
 }
@@ -58,9 +59,9 @@ unsafe extern "C" {
     fn kill(pid: i32, signal: i32) -> i32;
 }
 
-fn command(words: &[String], want: i32) -> Result<Measured, String> {
+fn command(words: &[String], env: &J, want: i32) -> Result<Measured, String> {
     let began = Instant::now();
-    let child = start(words, false)?;
+    let child = start(words, env, false)?;
     let mut status = 0;
     let mut usage = Usage { times: [0; 4], max_rss_kb: 0, rest: [0; 13] };
     // Waited for here and nowhere else, so the id is still ours.
@@ -72,11 +73,11 @@ fn command(words: &[String], want: i32) -> Result<Measured, String> {
     Ok(Measured { ms, mb: usage.max_rss_kb as f64 / 1024.0 })
 }
 
-fn server(words: &[String], path: &str) -> Result<Measured, String> {
+fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let words: Vec<_> = words.iter().map(|w| w.replace("{port}", &port.to_string())).collect();
     let began = Instant::now();
-    let mut child = start(&words, true)?;
+    let mut child = start(&words, env, true)?;
     let id = child.id();
     let result = loop {
         if answers(port, path) { break Ok(Measured { ms: began.elapsed().as_secs_f64() * 1000.0, mb: tree_mb(id) }); }
@@ -124,7 +125,7 @@ pub fn self_contained(b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    fn run(words: &[&str], want: i32) -> Result<Measured, String> { command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), want) }
+    fn run(words: &[&str], want: i32) -> Result<Measured, String> { command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &crate::json::parse(r#"{"CODE":3}"#).unwrap(), want) }
 
     #[test]
     fn times_a_command_and_checks_how_it_ended() {
@@ -132,6 +133,7 @@ mod tests {
         assert!(m.ms >= 50.0 && m.ms < 1000.0 && m.mb > 0.1, "{} {}", m.ms, m.mb);
         assert!(run(&["sh", "-c", "exit 3"], 3).is_ok());
         assert!(run(&["sh", "-c", "exit 3"], 0).is_err());
+        assert!(run(&["sh", "-c", "exit $CODE"], 3).is_ok());
         assert!(run(&["sh", "-c", "kill -9 $$"], 137).is_ok());
         assert!(run(&["/no/such"], 0).is_err());
     }
