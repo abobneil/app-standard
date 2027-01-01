@@ -27,8 +27,8 @@ Add the text of `templates/global.md` to the personal instructions of each agent
 Each [release](https://github.com/abobneil/app-standard/releases) holds the built file. Pin its checksum:
 
 ```sh
-curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.2.0/appcheck
-echo "3827e64cf910cba41c192cd2e9e6bfaa13aceb9488776826c489288e60529c57  appcheck" | sha256sum --check && chmod +x appcheck
+curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.3.0/appcheck
+echo "be628ba4a97015b4dd546ac594ffba8636e03c8e297fe883f51b4c9becd4160c  appcheck" | sha256sum --check && chmod +x appcheck
 ./appcheck --base origin/main
 ```
 

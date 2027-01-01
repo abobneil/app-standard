@@ -14,7 +14,7 @@ const USAGE: &str = "\
 Usage:
   appcheck [--base <ref>]   Measure this app against appcheck.json. Fails over a limit, or when a limit is looser
                             than on the base (default: the base CI names, else origin/main)
-  appcheck record           Measure it, and tighten the limits to today's numbers plus a quarter
+  appcheck record           Measure it, and tighten the limits to today's numbers plus a quarter (never below 30 ms)
   appcheck init <kind>      Add the standard to this repository. Kinds: cli, desktop, web, service
   appcheck repos            Every GitHub repository you own, and which ones follow the standard (needs gh). Fails when one
                             started since January 1, 2027 doesn't
@@ -176,6 +176,9 @@ fn set(o: &mut J, key: &str, v: J) {
     }
 }
 
+/// Below this, the machine's own noise is larger than what an app gains or loses, and nobody can feel it.
+const INSTANT: f64 = 30.0;
+
 /// Never raises a limit that holds already. A first limit for an app over the standard says so in `over`.
 fn record() -> Res<bool> {
     let mut j = load()?;
@@ -184,14 +187,23 @@ fn record() -> Res<bool> {
     let mut checks = j.get("checks").items().to_vec();
     for c in &mut checks {
         let m = measure::check(c)?;
-        for (key, n) in [("maxMs", m.ms), ("maxMb", m.mb)] {
-            let (old, new) = (limit(c, key), (n * 1.25).ceil().max(1.0));
+        for (key, n, least) in [("maxMs", m.ms, INSTANT), ("maxMb", m.mb, 1.0)] {
+            let (old, new) = (limit(c, key), (n * 1.25).ceil().max(least));
             if new < old || first { set(c, key, J::from(new)); }
         }
         if first && limit(c, "maxMs") > most { set(c, "over", J::from(format!("where this app stood when it joined the standard: {:.0} ms", m.ms))); }
         println!("{}: {:.1} ms, {:.1} MB. Limits: {} ms, {} MB", c.get("name"), m.ms, m.mb, c.get("maxMs"), c.get("maxMb"));
     }
     set(&mut j, "checks", J::Arr(checks));
+    let mut files = j.get("files").items().to_vec();
+    for f in &mut files {
+        let path = f.get("path").to_string();
+        let mb = measure::size_and_head(&path).ok_or(format!("{path} is missing"))?.0 as f64 / 1_048_576.0;
+        let new = (mb * 1.25).ceil().max(1.0);
+        if new < limit(f, "maxMb") || first { set(f, "maxMb", J::from(new)); }
+        println!("{path}: {mb:.1} MB. Limit: {} MB", f.get("maxMb"));
+    }
+    if !files.is_empty() { set(&mut j, "files", J::Arr(files)); }
     std::fs::write(FILE, j.write(true) + "\n").map_err(|e| format!("{FILE}: {e}"))?;
     Ok(true)
 }
