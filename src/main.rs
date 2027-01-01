@@ -13,7 +13,7 @@ const MARK: &str = "<!-- app-standard:start -->";
 const USAGE: &str = "\
 Usage:
   appcheck [--base <ref>]   Measure this app against appcheck.json. Fails over a limit, or when a limit is looser
-                            than on the base (default: origin/main, or what CI names in APPCHECK_BASE)
+                            than on the base (default: the base CI names, else origin/main)
   appcheck record           Measure it, and tighten the limits to today's numbers plus a quarter
   appcheck init <kind>      Add the standard to this repository. Kinds: cli, desktop, web, service
   appcheck repos            Every GitHub repository you own, and which ones follow the standard (needs gh)
@@ -71,6 +71,9 @@ fn load() -> Res<J> {
         }
         if c.get("run").items().is_empty() || c.get("run").items().iter().any(|a| a.str().is_none()) { return Err(format!("{FILE}: check {} needs run, a list of words", c.get("name"))); }
     }
+    for f in j.get("files").items() {
+        if f.get("path").str().is_none() || f.get("maxMb").num().is_none_or(|n| n <= 0.0) { return Err(format!("{FILE}: each of files needs path and maxMb")); }
+    }
     Ok(j)
 }
 
@@ -111,10 +114,10 @@ fn files(j: &J) -> Vec<String> {
     let mut bad = Vec::new();
     for f in j.get("files").items() {
         let path = f.get("path").to_string();
-        let Ok(bytes) = std::fs::read(&path) else { bad.push(format!("{path} is missing")); continue };
-        let mb = bytes.len() as f64 / 1_048_576.0;
-        let max = f.get("maxMb").num().unwrap_or(f64::INFINITY);
-        let alone = !f.get("selfContained").truthy() || measure::self_contained(&bytes);
+        let Some((size, head)) = measure::size_and_head(&path) else { bad.push(format!("{path} is missing")); continue };
+        let mb = size as f64 / 1_048_576.0;
+        let max = limit(f, "maxMb");
+        let alone = !f.get("selfContained").truthy() || measure::self_contained(&head);
         println!("{} {path}: {mb:.1} MB of {max}{}", if mb <= max && alone { "ok  " } else { "OVER" }, if alone { "" } else { ", and it needs other files to start" });
         if mb > max { bad.push(format!("{path} is over its size limit")); }
         if !alone { bad.push(format!("{path} is not self-contained")); }
@@ -124,7 +127,9 @@ fn files(j: &J) -> Vec<String> {
 
 /// What is looser than on the base: a check or file dropped or changed, or a higher limit.
 fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
-    let named = base.map(String::from).or_else(|| std::env::var("APPCHECK_BASE").ok().filter(|b| !b.is_empty()));
+    let set = |name: &str| std::env::var(name).ok().filter(|b| !b.is_empty());
+    // Fleet CI names the commit a pull request goes into, and GitHub its branch.
+    let named = base.map(String::from).or_else(|| set("APPCHECK_BASE")).or_else(|| set("FLEET_CI_BASE_SHA")).or_else(|| set("GITHUB_BASE_REF").map(|b| format!("origin/{b}")));
     let base = named.clone().unwrap_or("origin/main".into());
     if git(&["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")]).is_none() {
         // A base that was asked for and can't be read must not pass as "nothing got looser".
@@ -132,10 +137,11 @@ fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
         println!("note no {base} here, so the limits are not compared with earlier ones");
         return Ok(Vec::new());
     }
-    let Some(before) = git(&["show", &format!("{base}:./{FILE}")]) else {
+    if git(&["ls-tree", "--name-only", &base, "--", FILE]).ok_or(format!("cannot read {base}"))?.trim().is_empty() {
         println!("note {base} has no {FILE} yet");
         return Ok(Vec::new());
-    };
+    }
+    let before = git(&["show", &format!("{base}:./{FILE}")]).ok_or(format!("cannot read {FILE} on {base}"))?;
     let before = parse(&before).ok_or(format!("{FILE} on {base} is not JSON"))?;
     Ok(looser(&before, j))
 }

@@ -4,6 +4,8 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 const LAUNCHES: usize = 20;
@@ -11,7 +13,7 @@ const LAUNCHES: usize = 20;
 const SERVER_LAUNCHES: usize = 5;
 /// A busy machine can spoil a round, and a slow app can't get lucky in one: the best round counts.
 const ROUNDS: usize = 3;
-const GIVE_UP: Duration = Duration::from_secs(30);
+const GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
 
 pub struct Measured { pub ms: f64, pub mb: f64 }
 
@@ -42,12 +44,15 @@ fn percentile(all: &mut [f64]) -> f64 {
     all[(all.len() * 95).div_ceil(100) - 1]
 }
 
-fn start(words: &[String], env: &J, group: bool) -> Result<Child, String> {
+/// In a process group of its own, so that everything it starts can be ended with it.
+fn start(words: &[String], env: &J) -> Result<Child, String> {
     let mut c = Command::new(&words[0]);
     c.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     c.envs(env.pairs().iter().map(|(k, v)| (k, v.to_string())));
-    if group { c.process_group(0); }
-    c.spawn().map_err(|e| format!("cannot start {}: {e}", words[0]))
+    watch_signals();
+    let child = c.process_group(0).spawn().map_err(|e| format!("cannot start {}: {e}", words[0]))?;
+    GROUP.store(child.id() as i32, Ordering::SeqCst);
+    Ok(child)
 }
 
 // The kernel's own account of a finished process: struct rusage, of which only ru_maxrss (KB) is read here.
@@ -57,16 +62,47 @@ struct Usage { times: [i64; 4], max_rss_kb: i64, rest: [i64; 13] }
 unsafe extern "C" {
     fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut Usage) -> i32;
     fn kill(pid: i32, signal: i32) -> i32;
+    fn signal(number: i32, handler: usize) -> usize;
+    fn _exit(code: i32) -> !;
+}
+
+/// The group being measured, 0 for none.
+static GROUP: AtomicI32 = AtomicI32::new(0);
+
+fn end_group() {
+    let group = GROUP.swap(0, Ordering::SeqCst);
+    if group > 0 { unsafe { kill(-group, 9); } }
+}
+
+/// Ctrl-C must not leave a server behind. Only what a signal handler may call: kill, _exit and atomics.
+extern "C" fn on_signal(number: i32) {
+    end_group();
+    unsafe { _exit(128 + number) }
+}
+
+fn watch_signals() {
+    for n in [1, 2, 15] { unsafe { signal(n, on_signal as *const () as usize); } }
 }
 
 fn command(words: &[String], env: &J, want: i32) -> Result<Measured, String> {
     let began = Instant::now();
-    let child = start(words, env, false)?;
+    let child = start(words, env)?;
+    let (done, over) = channel::<()>();
+    // Ends one that never does. Waiting below stays a plain wait, so the time is exact.
+    let watchdog = std::thread::spawn(move || {
+        let late = over.recv_timeout(GIVE_UP) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        if late { end_group(); }
+        late
+    });
     let mut status = 0;
     let mut usage = Usage { times: [0; 4], max_rss_kb: 0, rest: [0; 13] };
     // Waited for here and nowhere else, so the id is still ours.
     let got = unsafe { wait4(child.id() as i32, &mut status, 0, &mut usage) };
     let ms = began.elapsed().as_secs_f64() * 1000.0;
+    drop(done);
+    let late = watchdog.join().unwrap_or(false);
+    end_group(); // what it left running
+    if late { return Err(format!("{} did not end within {} s", words.join(" "), GIVE_UP.as_secs())); }
     if got < 0 { return Err("could not wait for it".into()); }
     let ended = if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) };
     if ended != want { return Err(format!("{} ended with {ended}, not {want}", words.join(" "))); }
@@ -77,7 +113,7 @@ fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let words: Vec<_> = words.iter().map(|w| w.replace("{port}", &port.to_string())).collect();
     let began = Instant::now();
-    let mut child = start(&words, env, true)?;
+    let mut child = start(&words, env)?;
     let id = child.id();
     let result = loop {
         if answers(port, path) { break Ok(Measured { ms: began.elapsed().as_secs_f64() * 1000.0, mb: tree_mb(id) }); }
@@ -85,7 +121,7 @@ fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
         if began.elapsed() > GIVE_UP { break Err(format!("no answer on port {port} within {} s", GIVE_UP.as_secs())); }
         std::thread::sleep(Duration::from_millis(2));
     };
-    unsafe { kill(-(id as i32), 9) }; // it and everything it started: they are one group
+    end_group();
     let _ = child.wait();
     result
 }
@@ -112,6 +148,16 @@ fn tree_mb(group: u32) -> f64 {
     kb.sum::<f64>() / 1024.0
 }
 
+/// A file's size, and its start, which holds all that `self_contained` needs. Not the whole file: Linux counts the
+/// memory this process holds toward the programs it starts.
+pub fn size_and_head(path: &str) -> Option<(u64, Vec<u8>)> {
+    let f = std::fs::File::open(path).ok()?;
+    let size = f.metadata().ok().filter(|m| m.is_file())?.len();
+    let mut head = Vec::new();
+    f.take(65_536).read_to_end(&mut head).ok()?;
+    Some((size, head))
+}
+
 /// An ELF file that names no loader needs nothing else to start.
 pub fn self_contained(b: &[u8]) -> bool {
     let n = |at: usize, len: usize| b.get(at..at + len).map(|s| s.iter().rev().fold(0usize, |n, x| n << 8 | *x as usize));
@@ -125,7 +171,9 @@ pub fn self_contained(b: &[u8]) -> bool {
 mod tests {
     use super::*;
 
-    fn run(words: &[&str], want: i32) -> Result<Measured, String> { command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &crate::json::parse(r#"{"CODE":3}"#).unwrap(), want) }
+    /// One at a time, as the tool itself does: there is one group to end.
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    fn run(words: &[&str], want: i32) -> Result<Measured, String> { let _turn = TURN.lock(); command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &crate::json::parse(r#"{"CODE":3}"#).unwrap(), want) }
 
     #[test]
     fn times_a_command_and_checks_how_it_ended() {
@@ -136,6 +184,16 @@ mod tests {
         assert!(run(&["sh", "-c", "exit $CODE"], 3).is_ok());
         assert!(run(&["sh", "-c", "kill -9 $$"], 137).is_ok());
         assert!(run(&["/no/such"], 0).is_err());
+        assert!(run(&["sleep", "60"], 0).err().unwrap().contains("did not end"));
+    }
+
+    #[test]
+    fn nothing_it_started_stays() {
+        let mark = format!("3{}", std::process::id());
+        run(&["sh", "-c", &format!("sleep {mark} & exit 0")], 0).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        let left = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|p| std::fs::read(p.path().join("cmdline")).ok());
+        assert_eq!(left.filter(|c| c.starts_with(format!("sleep\0{mark}").as_bytes())).count(), 0);
     }
 
     #[test]
