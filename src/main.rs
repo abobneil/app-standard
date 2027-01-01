@@ -115,10 +115,10 @@ fn files(j: &J) -> Vec<String> {
     let mut bad = Vec::new();
     for f in j.get("files").items() {
         let path = f.get("path").to_string();
-        let Some((size, head)) = measure::size_and_head(&path) else { bad.push(format!("{path} is missing")); continue };
+        let Some((file, size)) = measure::find(&path) else { bad.push(format!("{path} is missing")); continue };
         let mb = size as f64 / 1_048_576.0;
         let max = limit(f, "maxMb");
-        let alone = !f.get("selfContained").truthy() || measure::self_contained(&head);
+        let alone = !f.get("selfContained").truthy() || measure::self_contained(&file, &path);
         println!("{} {path}: {mb:.1} MB of {max}{}", if mb <= max && alone { "ok  " } else { "OVER" }, if alone { "" } else { ", and it needs other files to start" });
         if mb > max { bad.push(format!("{path} is over its size limit")); }
         if !alone { bad.push(format!("{path} is not self-contained")); }
@@ -150,7 +150,7 @@ fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
 fn looser(before: &J, now: &J) -> Vec<String> {
     let mut bad = Vec::new();
     if before.get("kind") != now.get("kind") { bad.push("kind changed".into()); }
-    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready"][..]), ("files", "path", &["selfContained"][..])] {
+    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready", "window"][..]), ("files", "path", &["selfContained"][..])] {
         for b in before.get(list).items() {
             let what = b.get(id);
             let Some(n) = now.get(list).items().iter().find(|n| n.get(id) == what) else { bad.push(format!("{what} was removed")); continue };
@@ -198,7 +198,7 @@ fn record() -> Res<bool> {
     let mut files = j.get("files").items().to_vec();
     for f in &mut files {
         let path = f.get("path").to_string();
-        let mb = measure::size_and_head(&path).ok_or(format!("{path} is missing"))?.0 as f64 / 1_048_576.0;
+        let mb = measure::find(&path).ok_or(format!("{path} is missing"))?.1 as f64 / 1_048_576.0;
         let new = (mb * 1.25).ceil().max(1.0);
         if new < limit(f, "maxMb") || first { set(f, "maxMb", J::from(new)); }
         println!("{path}: {mb:.1} MB. Limit: {} MB", f.get("maxMb"));

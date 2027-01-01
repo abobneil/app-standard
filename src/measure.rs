@@ -1,16 +1,20 @@
 //! Starts an app again and again, and takes the 95th percentile of the time and the most memory it held.
 use crate::json::J;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::mpsc::channel;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[cfg_attr(unix, path = "measure/unix.rs")]
+#[cfg_attr(windows, path = "measure/windows.rs")]
+mod system;
+use system::App;
+
 const LAUNCHES: usize = 20;
-/// A server starts slower and holds a port, so it is started fewer times.
-const SERVER_LAUNCHES: usize = 5;
+/// A server or a window starts slower, so it is started fewer times.
+const SLOW_LAUNCHES: usize = 5;
 /// A busy machine can spoil a round, and a slow app can't get lucky in one: the best round counts.
 const ROUNDS: usize = 3;
 const GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
@@ -21,14 +25,18 @@ pub fn check(c: &J) -> Result<Measured, String> {
     let name = c.get("name");
     let words: Vec<String> = c.get("run").items().iter().map(J::to_string).collect();
     let max = c.get("maxMs").num().unwrap_or(0.0);
-    let ready = c.get("ready").str();
-    let once = || match ready { Some(path) => server(&words, c.get("env"), path), None => command(&words, c.get("env"), c.get("exit").num().unwrap_or(0.0) as i32) };
+    let (ready, window) = (c.get("ready").str(), c.get("window"));
+    let once = || match ready {
+        Some(path) => server(&words, c.get("env"), path),
+        None if window.truthy() => until(&words, c.get("env"), "no window on the screen with something in it", |app| app.shows(window)),
+        None => command(&words, c.get("env"), c.get("exit").num().unwrap_or(0.0) as i32),
+    };
     let fail = |e: String| format!("{name}: {e}");
     once().map_err(fail)?; // the first start fills the disk cache
     let mut best = Measured { ms: f64::INFINITY, mb: 0.0 };
     for _ in 0..ROUNDS {
         let mut all = Vec::new();
-        for _ in 0..if ready.is_some() { SERVER_LAUNCHES } else { LAUNCHES } {
+        for _ in 0..if ready.is_some() || window.truthy() { SLOW_LAUNCHES } else { LAUNCHES } {
             let m = once().map_err(fail)?;
             all.push(m.ms);
             best.mb = best.mb.max(m.mb);
@@ -44,156 +52,184 @@ fn percentile(all: &mut [f64]) -> f64 {
     all[(all.len() * 95).div_ceil(100) - 1]
 }
 
-/// In a process group of its own, so that everything it starts can be ended with it.
-fn start(words: &[String], env: &J) -> Result<Child, String> {
+fn command_line(words: &[String], env: &J) -> Command {
     let mut c = Command::new(&words[0]);
     c.args(&words[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     c.envs(env.pairs().iter().map(|(k, v)| (k, v.to_string())));
-    watch_signals();
-    let child = c.process_group(0).spawn().map_err(|e| format!("cannot start {}: {e}", words[0]))?;
-    GROUP.store(child.id() as i32, Ordering::SeqCst);
-    Ok(child)
-}
-
-// The kernel's own account of a finished process: struct rusage, of which only ru_maxrss (KB) is read here.
-#[repr(C)]
-struct Usage { times: [i64; 4], max_rss_kb: i64, rest: [i64; 13] }
-
-unsafe extern "C" {
-    fn wait4(pid: i32, status: *mut i32, options: i32, usage: *mut Usage) -> i32;
-    fn kill(pid: i32, signal: i32) -> i32;
-    fn signal(number: i32, handler: usize) -> usize;
-    fn _exit(code: i32) -> !;
-}
-
-/// The group being measured, 0 for none.
-static GROUP: AtomicI32 = AtomicI32::new(0);
-
-fn end_group() {
-    let group = GROUP.swap(0, Ordering::SeqCst);
-    if group > 0 { unsafe { kill(-group, 9); } }
-}
-
-/// Ctrl-C must not leave a server behind. Only what a signal handler may call: kill, _exit and atomics.
-extern "C" fn on_signal(number: i32) {
-    end_group();
-    unsafe { _exit(128 + number) }
-}
-
-fn watch_signals() {
-    for n in [1, 2, 15] { unsafe { signal(n, on_signal as *const () as usize); } }
+    c
 }
 
 fn command(words: &[String], env: &J, want: i32) -> Result<Measured, String> {
     let began = Instant::now();
-    let child = start(words, env)?;
-    let (done, over) = channel::<()>();
-    // Ends one that never does. Waiting below stays a plain wait, so the time is exact.
-    let watchdog = std::thread::spawn(move || {
-        let late = over.recv_timeout(GIVE_UP) == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
-        if late { end_group(); }
-        late
-    });
-    let mut status = 0;
-    let mut usage = Usage { times: [0; 4], max_rss_kb: 0, rest: [0; 13] };
-    // Waited for here and nowhere else, so the id is still ours.
-    let got = unsafe { wait4(child.id() as i32, &mut status, 0, &mut usage) };
-    let ms = began.elapsed().as_secs_f64() * 1000.0;
-    drop(done);
-    let late = watchdog.join().unwrap_or(false);
-    end_group(); // what it left running
-    if late { return Err(format!("{} did not end within {} s", words.join(" "), GIVE_UP.as_secs())); }
-    if got < 0 { return Err("could not wait for it".into()); }
-    let ended = if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) };
-    if ended != want { return Err(format!("{} ended with {ended}, not {want}", words.join(" "))); }
-    Ok(Measured { ms, mb: usage.max_rss_kb as f64 / 1024.0 })
+    match App::start(words, env)?.finish(began)? {
+        None => Err(format!("{} did not end within {} s", words.join(" "), GIVE_UP.as_secs())),
+        Some((_, code)) if code != want => Err(format!("{} ended with {code}, not {want}", words.join(" "))),
+        Some((m, _)) => Ok(m),
+    }
 }
 
 fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let words: Vec<_> = words.iter().map(|w| w.replace("{port}", &port.to_string())).collect();
+    until(&words, env, &format!("no answer on port {port}"), |_| Ok(answers(port, path)))
+}
+
+/// Starts an app that keeps running, and ends it when it is ready.
+fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App) -> Result<bool, String>) -> Result<Measured, String> {
     let began = Instant::now();
-    let mut child = start(&words, env)?;
-    let id = child.id();
-    let result = loop {
-        if answers(port, path) { break Ok(Measured { ms: began.elapsed().as_secs_f64() * 1000.0, mb: tree_mb(id) }); }
-        if let Ok(Some(s)) = child.try_wait() { break Err(format!("it ended before it answered ({s})")); }
-        if began.elapsed() > GIVE_UP { break Err(format!("no answer on port {port} within {} s", GIVE_UP.as_secs())); }
+    let mut app = App::start(words, env)?;
+    loop {
+        if ready(&app)? { return Ok(Measured { ms: began.elapsed().as_secs_f64() * 1000.0, mb: app.mb() }); }
+        if let Some(how) = app.ended() { return Err(format!("it ended before it was ready ({how})")); }
+        if began.elapsed() > GIVE_UP { return Err(format!("{missing} within {} s", GIVE_UP.as_secs())); }
         std::thread::sleep(Duration::from_millis(2));
-    };
-    end_group();
-    let _ = child.wait();
-    result
+    }
 }
 
 /// A page counts as ready when it answers and the answer isn't an error.
 fn answers(port: u16, path: &str) -> bool {
-    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return false };
+    // Windows keeps trying a closed port for 2 seconds, which would count as the app's time.
+    let Ok(mut s) = TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(50)) else { return false };
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = s.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes());
     let mut head = [0; 12];
     s.read_exact(&mut head).is_ok() && matches!(head[9], b'2' | b'3')
 }
 
-/// The most memory each process of the group has held, added up.
-fn tree_mb(group: u32) -> f64 {
-    let Ok(all) = std::fs::read_dir("/proc") else { return 0.0 };
-    let kb = all.flatten().filter_map(|p| {
-        let stat = std::fs::read_to_string(p.path().join("stat")).ok()?;
-        // After the name, which may hold spaces: state, parent, group.
-        if stat.rsplit_once(')')?.1.split_whitespace().nth(2)? != group.to_string() { return None; }
-        let status = std::fs::read_to_string(p.path().join("status")).ok()?;
-        status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?.trim().split(' ').next()?.parse::<f64>().ok()
-    });
-    kb.sum::<f64>() / 1024.0
+/// A file as it is named in appcheck.json, which leaves out the .exe of Windows.
+pub fn find(path: &str) -> Option<(File, u64)> {
+    [path, &format!("{path}{}", std::env::consts::EXE_SUFFIX)].iter().find_map(|p| {
+        let f = File::open(p).ok()?;
+        let m = f.metadata().ok().filter(|m| m.is_file())?;
+        Some((f, m.len()))
+    })
 }
 
-/// A file's size, and its start, which holds all that `self_contained` needs. Not the whole file: Linux counts the
+/// Whether a program starts on a machine that has nothing but its operating system. Not read whole: Linux counts the
 /// memory this process holds toward the programs it starts.
-pub fn size_and_head(path: &str) -> Option<(u64, Vec<u8>)> {
-    let f = std::fs::File::open(path).ok()?;
-    let size = f.metadata().ok().filter(|m| m.is_file())?.len();
+pub fn self_contained(f: &File, path: &str) -> bool {
     let mut head = Vec::new();
-    f.take(65_536).read_to_end(&mut head).ok()?;
-    Some((size, head))
+    if f.take(65_536).read_to_end(&mut head).is_err() { return false; }
+    if head.starts_with(b"MZ") { windows_program(f, &head, path).unwrap_or(false) } else { linux_program(&head) }
+}
+
+fn number(b: &[u8], at: usize, len: usize) -> Option<usize> {
+    b.get(at..at.checked_add(len)?).map(|s| s.iter().rev().fold(0, |n, x| n << 8 | *x as usize))
 }
 
 /// An ELF file that names no loader needs nothing else to start.
-pub fn self_contained(b: &[u8]) -> bool {
-    let n = |at: usize, len: usize| b.get(at..at + len).map(|s| s.iter().rev().fold(0usize, |n, x| n << 8 | *x as usize));
+fn linux_program(b: &[u8]) -> bool {
     if !b.starts_with(b"\x7fELF\x02\x01") { return false; }
-    let (Some(table), Some(size), Some(count)) = (n(32, 8), n(54, 2), n(56, 2)) else { return false };
+    let (Some(table), Some(size), Some(count)) = (number(b, 32, 8), number(b, 54, 2), number(b, 56, 2)) else { return false };
     const INTERP: usize = 3;
-    (0..count).all(|i| n(table + i * size, 4).is_some_and(|kind| kind != INTERP))
+    (0..count).all(|i| number(b, table + i * size, 4).is_some_and(|kind| kind != INTERP))
+}
+
+/// A PE file needs nothing else when every DLL it names is part of Windows, and it is no .NET program without its .NET.
+fn windows_program(f: &File, head: &[u8], path: &str) -> Option<bool> {
+    let pe = number(head, 0x3c, 4)?;
+    if head.get(pe..pe + 4)? != b"PE\0\0" { return None; }
+    let (sections, options) = (number(head, pe + 6, 2)?, pe + 24);
+    let folders = options + if number(head, options, 2)? == 0x20b { 112 } else { 96 };
+    let table = options + number(head, pe + 20, 2)?;
+    let address = |folder: usize| if folder < number(head, folders - 4, 4)? { number(head, folders + folder * 8, 4) } else { Some(0) };
+    // Addresses are those in memory. The section that holds one says where it is in the file.
+    let read = |address: usize| (0..sections).find_map(|i| {
+        let at = table + i * 40;
+        let inside = address.checked_sub(number(head, at + 12, 4)?)?;
+        if inside >= number(head, at + 16, 4)? { return None; }
+        let mut b = Vec::new();
+        (&*f).seek(SeekFrom::Start((number(head, at + 20, 4)? + inside) as u64)).ok()?;
+        f.take(64).read_to_end(&mut b).ok()?;
+        Some(b)
+    });
+    const DOTNET: usize = 14;
+    if address(DOTNET)? != 0 || Path::new(path).with_extension("runtimeconfig.json").exists() { return Some(false); }
+    for (folder, size, name) in [(1, 20, 12), (13, 32, 4)] { // DLLs loaded at the start, and those loaded when first used
+        let mut at = address(folder)?;
+        while at != 0 {
+            let dll = number(&read(at)?, name, 4)?;
+            if dll == 0 { break; }
+            let dll = read(dll)?;
+            if !part_of_windows(&String::from_utf8_lossy(dll.split(|b| *b == 0).next()?).to_lowercase()) { return Some(false); }
+            at += size;
+        }
+    }
+    Some(true)
+}
+
+fn part_of_windows(dll: &str) -> bool {
+    // Microsoft's C++ libraries: many machines have them in the system folder, and a new one does not.
+    if ["vcruntime", "msvcp1", "msvcr1", "concrt", "vcomp", "mfc"].iter().any(|p| dll.starts_with(p)) { return false; }
+    // Windows resolves api-ms-win-… names itself. Away from Windows there is no folder to look in.
+    dll.starts_with("api-ms-win-") || !cfg!(windows) || std::env::var_os("SystemRoot").is_some_and(|r| Path::new(&r).join("System32").join(dll).exists())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// One at a time, as the tool itself does: there is one group to end.
+    /// One at a time, as the tool itself does: on Linux there is one group to end.
     static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn run(words: &[&str], want: i32) -> Result<Measured, String> { let _turn = TURN.lock(); command(&words.iter().map(|w| w.to_string()).collect::<Vec<_>>(), &crate::json::parse(r#"{"CODE":3}"#).unwrap(), want) }
+    fn words(w: &[&str]) -> Vec<String> { w.iter().map(|w| w.to_string()).collect() }
+    fn run(w: &[&str], want: i32) -> Result<Measured, String> { let _turn = TURN.lock(); command(&words(w), &crate::json::parse(r#"{"CODE":3}"#).unwrap(), want) }
+    #[cfg(unix)]
+    fn shell(line: &str, want: i32) -> Result<Measured, String> { run(&["sh", "-c", line], want) }
+    #[cfg(windows)]
+    fn shell(line: &str, want: i32) -> Result<Measured, String> { run(&["cmd", "/d", "/c", line], want) }
+    const WAIT: [&str; 2] = if cfg!(windows) { ["ping -n 2 127.0.0.1", "ping -n 60 127.0.0.1"] } else { ["sleep 1", "sleep 60"] };
 
     #[test]
     fn times_a_command_and_checks_how_it_ended() {
-        let m = run(&["sleep", "0.05"], 0).unwrap();
-        assert!(m.ms >= 50.0 && m.ms < 1000.0 && m.mb > 0.1, "{} {}", m.ms, m.mb);
-        assert!(run(&["sh", "-c", "exit 3"], 3).is_ok());
-        assert!(run(&["sh", "-c", "exit 3"], 0).is_err());
-        assert!(run(&["sh", "-c", "exit $CODE"], 3).is_ok());
-        assert!(run(&["sh", "-c", "kill -9 $$"], 137).is_ok());
+        let m = shell(WAIT[0], 0).unwrap();
+        assert!(m.ms >= 900.0 && m.ms < 1900.0 && m.mb > 0.1, "{} {}", m.ms, m.mb);
+        assert!(shell("exit 3", 3).is_ok());
+        assert!(shell("exit 3", 0).is_err());
+        assert!(shell(if cfg!(windows) { "exit %CODE%" } else { "exit $CODE" }, 3).is_ok());
         assert!(run(&["/no/such"], 0).is_err());
-        assert!(run(&["sleep", "60"], 0).err().unwrap().contains("did not end"));
+        assert!(shell(WAIT[1], 0).err().unwrap().contains("did not end"));
+        #[cfg(unix)]
+        assert!(shell("kill -9 $$", 137).is_ok());
     }
 
+    #[cfg(unix)]
     #[test]
     fn nothing_it_started_stays() {
         let mark = format!("3{}", std::process::id());
-        run(&["sh", "-c", &format!("sleep {mark} & exit 0")], 0).unwrap();
+        shell(&format!("sleep {mark} & exit 0"), 0).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         let left = std::fs::read_dir("/proc").unwrap().flatten().filter_map(|p| std::fs::read(p.path().join("cmdline")).ok());
         assert_eq!(left.filter(|c| c.starts_with(format!("sleep\0{mark}").as_bytes())).count(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_it_started_stays() {
+        let mark = format!("127.0.{}.{}", std::process::id() / 4 % 250, std::process::id() / 1000 % 250);
+        shell(&format!("start /b ping -n 60 {mark} & exit 0"), 0).unwrap();
+        let all = Command::new("powershell").args(["-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"Name='ping.exe'\").CommandLine"]).output().unwrap();
+        assert!(all.status.success() && !String::from_utf8_lossy(&all.stdout).contains(&mark));
+    }
+
+    #[test]
+    fn a_server_is_ready_when_it_answers() {
+        let _turn = TURN.lock();
+        let me = std::env::current_exe().unwrap();
+        let w = words(&[me.to_str().unwrap(), "--exact", "measure::tests::serve", "--ignored", "--nocapture", "--skip", "{port}"]);
+        let m = server(&w, &J::Null, "/").unwrap();
+        assert!(m.ms >= 300.0 && m.ms < 900.0 && m.mb > 0.1, "{} {}", m.ms, m.mb);
+    }
+
+    #[test]
+    #[ignore = "started by the test above"]
+    fn serve() {
+        std::thread::sleep(Duration::from_millis(300));
+        let l = TcpListener::bind(("127.0.0.1", std::env::args().next_back().unwrap().parse().unwrap())).unwrap();
+        for s in l.incoming() {
+            let mut s = s.unwrap();
+            let _ = s.read(&mut [0; 512]);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        }
     }
 
     #[test]
@@ -202,11 +238,17 @@ mod tests {
         assert_eq!(percentile(&mut [1.0, 5.0, 2.0]), 5.0);
     }
 
+    fn alone(path: &str) -> bool { self_contained(&File::open(path).unwrap(), path) }
+
     #[test]
-    fn a_static_file_is_self_contained_and_a_script_is_not() {
-        assert!(self_contained(&std::fs::read(std::env::current_exe().unwrap()).unwrap()));
-        assert!(!self_contained(&std::fs::read("/usr/bin/env").unwrap()));
-        assert!(!self_contained(b"#!/bin/sh"));
-        assert!(!self_contained(b"\x7fELF\x02\x01"));
+    fn this_file_is_self_contained_and_a_script_is_not() {
+        assert!(alone(std::env::current_exe().unwrap().to_str().unwrap()));
+        assert!(!alone("build.sh"));
+        assert!(!linux_program(b"\x7fELF\x02\x01"));
+        #[cfg(unix)]
+        assert!(!alone("/usr/bin/env"));
+        #[cfg(windows)]
+        assert!(alone(r"C:\Windows\System32\cmd.exe") && !alone(r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\MSBuild.exe"));
+        assert!(part_of_windows("api-ms-win-crt-heap-l1-1-0.dll") && !part_of_windows("vcruntime140.dll"));
     }
 }
