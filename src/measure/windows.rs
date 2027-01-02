@@ -227,7 +227,8 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
 
 /// Since when it is ready: it shows something, it answers, and the screen has had that picture since. Asking Windows for the
 /// picture of a window holds it up, so that comes later and only proves what there was to see. When the screen doesn't show
-/// that picture, or can't be followed, the time is that of the asking: late, and never too early.
+/// that picture, or can't be followed, the time is that of the asking, 50 ms late or more, and a
+/// note says so: the window may be covered.
 fn ready(top: Handle, part: Handle, began: Instant) -> Option<Instant> {
     const LOOK: Duration = Duration::from_millis(50);
     const SLOW: Duration = Duration::from_millis(50); // the standard's limit for an answer
@@ -248,7 +249,12 @@ fn ready(top: Handle, part: Handle, began: Instant) -> Option<Instant> {
     let got = Instant::now();
     if answer()? || got - asked > SLOW * 2 { usable = Instant::now(); }
     std::thread::sleep(LOOK); // what was drawn just now may not be on the screen yet
-    Some(screen::shown_since(&place(part)?, &seen, began).unwrap_or(got).max(usable))
+    let shown = screen::shown_since(&place(part)?, &seen, began).unwrap_or_else(|| {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| eprintln!("note: the screen didn't show exactly this window, so its time is 50 ms or more too long. Is it covered, see-through, or on a screen that isn't at 100%?"));
+        got
+    });
+    Some(shown.max(usable))
 }
 
 /// Where the inside of a window is on the screen, in real pixels.
