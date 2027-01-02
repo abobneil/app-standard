@@ -43,6 +43,8 @@ pub fn check(c: &J) -> Result<Measured, String> {
     for _ in 0..ROUNDS {
         let mut all = Vec::new();
         for _ in 0..if ready.is_some() || window.truthy() { SLOW_LAUNCHES } else { LAUNCHES } {
+            // Windows is still busy with the window that just closed. A click comes at a quiet moment.
+            if window.truthy() { std::thread::sleep(Duration::from_millis(300)); }
             let m = once().map_err(fail)?;
             all.push(m.ms);
             best.mb = best.mb.max(m.mb);
