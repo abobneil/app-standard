@@ -1,6 +1,6 @@
 //! A Windows app whose window is there within 30 ms of a click. Copy it to start a new desktop app.
 //!
-//! A new window needs about 50 ms: 15 to 40 for the app and Windows to make it, and then two frames of the screen. So
+//! A new window needs 50 ms or more: 15 to 40 for the app and Windows to make it, and then two frames of the screen. So
 //! this app makes its window once, when the user signs in (`instant-window --background`), and keeps it ready with all
 //! that is in it. "Cloaked" means that Windows draws it as always but doesn't show it. A click starts a second copy, which
 //! only says "show it" to the first and ends. Closing the window cloaks it again. It waits in about 2 MB of memory.

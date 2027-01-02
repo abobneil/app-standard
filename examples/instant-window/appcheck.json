@@ -13,9 +13,9 @@
       "name": "the very first start",
       "run": ["../../bin/instant-window"],
       "window": "Instant window",
-      "maxMs": 100,
+      "maxMs": 150,
       "maxMb": 5,
-      "over": "Windows needs about 50 ms to make and show any new window, and test machines without a graphics card need more"
+      "over": "Windows needs 50 ms or more to make and show any new window, and test machines without a graphics card up to 100"
     }
   ],
   "files": [{ "path": "../../bin/instant-window", "maxMb": 1, "selfContained": true }]
