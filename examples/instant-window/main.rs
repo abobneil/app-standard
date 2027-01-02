@@ -41,6 +41,8 @@ mod app {
         fn ShowWindow(window: Handle, how: i32) -> i32;
         fn IsIconic(window: Handle) -> i32;
         fn SetForegroundWindow(window: Handle) -> i32;
+        fn SetTimer(window: Handle, id: usize, ms: u32, call: Handle) -> usize;
+        fn KillTimer(window: Handle, id: usize) -> i32;
         fn LoadCursorW(app: Handle, name: usize) -> Handle;
         fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
         fn EndPaint(window: Handle, paint: *const Paint) -> i32;
@@ -58,6 +60,8 @@ mod app {
     const SHOW: u32 = 0x8001;
     const CLOSE: u32 = 0x10;
     const PAINT: u32 = 0xf;
+    const TIMER: u32 = 0x113;
+    const KEYBOARD: usize = 1;
 
     const HIDDEN: i32 = 0;
     const SHOWN: i32 = 4; // without taking the keyboard
@@ -73,14 +77,15 @@ mod app {
     /// Ready but not seen. Hiding it first gives the keyboard back to the app that had it before.
     fn put_away(window: Handle) {
         cloak(window, true);
-        unsafe { ShowWindow(window, HIDDEN); ShowWindow(window, SHOWN); }
+        unsafe { KillTimer(window, KEYBOARD); ShowWindow(window, HIDDEN); ShowWindow(window, SHOWN); }
     }
 
+    /// First the picture, and the keyboard a moment later: taking both at once holds the picture up by 3 ms.
     fn show(window: Handle) {
         cloak(window, false);
         unsafe {
             if IsIconic(window) != 0 { ShowWindow(window, RESTORED); }
-            SetForegroundWindow(window);
+            SetTimer(window, KEYBOARD, 20, null_mut());
         }
     }
 
@@ -88,6 +93,7 @@ mod app {
         match message {
             SHOW => show(window),
             CLOSE => put_away(window),
+            TIMER => unsafe { KillTimer(window, KEYBOARD); SetForegroundWindow(window); },
             PAINT => unsafe {
                 let mut paint = Paint { dc: null_mut(), rest: [0; 8] };
                 let dc = BeginPaint(window, &mut paint);

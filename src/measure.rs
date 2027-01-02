@@ -18,7 +18,7 @@ const SLOW_LAUNCHES: usize = 5;
 /// How long an app that waits in the background needs to show its window depends on luck: a click just before the screen's
 /// next picture is seen up to 17 ms sooner than one just after it. So it is started more often, and the middle one counts.
 /// The starts are spread evenly over those 17 ms: closing a window keeps step with the screen, and so would they.
-const REVEALS: usize = 11;
+const REVEALS: usize = 21;
 /// A busy machine can spoil a round, and a slow app can't get lucky in one: the best round counts.
 const ROUNDS: usize = 3;
 const GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
