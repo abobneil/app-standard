@@ -201,13 +201,14 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
 /// isn't the app's. A second picture tells how long it is now. It may also wait for an app that is busy again, so no more
 /// than three frames are taken off, and the time is never more than that too early.
 fn ready(top: Handle, part: Handle) -> Option<Instant> {
-    if !answers(top) || !answers(part) { return None; } // `drawn` waits for that thread
+    let answer = || answers(top) && answers(part);
+    if !answer() { return None; } // `drawn` waits for that thread
     const FRAMES: Duration = Duration::from_millis(50);
     let asked = Instant::now();
-    if !drawn(top, part) { return None; }
+    if !drawn(top, part) || !answer() { return None; } // it may be busy again
     let got = Instant::now();
     drawn(top, part);
-    Some(got.checked_sub(got.elapsed().min(FRAMES)).map_or(got, |t| t.max(asked)))
+    Some(asked.max(got - got.elapsed().min(FRAMES)))
 }
 
 /// Its thread takes messages, so a click or a key gets an answer.
@@ -333,11 +334,11 @@ mod tests {
         if how == "part" { button(); }
         if how == "late" { unsafe { SetTimer(top, 1, 200, null_mut()); } }
         if how == "half" { unsafe { SetWindowLongPtrW(top, -4, half as *const () as isize); } }
-        let mut m = [0; 6];
+        let (mut m, mut busy) = ([0; 6], false);
         while unsafe { GetMessageW(&mut m, null_mut(), 0, 0) } > 0 {
             unsafe { DispatchMessageW(&m); }
             const TIMER: u32 = 0x113;
-            if how == "late" && m[1] as u32 == TIMER { std::thread::sleep(Duration::from_millis(500)); button(); }
+            if how == "late" && m[1] as u32 == TIMER && !busy { busy = true; std::thread::sleep(Duration::from_millis(500)); button(); }
             if how == "stuck" { std::thread::sleep(Duration::from_secs(60)); }
         }
     }
