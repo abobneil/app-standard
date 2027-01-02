@@ -13,7 +13,10 @@ use std::sync::Arc;
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-type Handle = *mut c_void;
+#[path = "screen.rs"]
+mod screen;
+
+pub type Handle = *mut c_void;
 
 #[repr(C)]
 #[derive(Default)]
@@ -22,7 +25,7 @@ struct Limits { times: [i64; 2], flags: u32, working_set: [usize; 2], active: u3
 struct Ids { assigned: u32, listed: u32, ids: [usize; 256] }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
+pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
 #[repr(C)]
 #[derive(Default)]
 struct Bitmap { size: u32, width: i32, height: i32, planes: u16, bits: u16, rest: [u32; 7] }
@@ -50,6 +53,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetWindowDpiAwarenessContext(window: Handle) -> Handle;
     fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
+    fn WaitForInputIdle(process: Handle, ms: u32) -> u32;
     fn MonitorFromWindow(window: Handle, otherwise: u32) -> Handle;
     fn EnumWindows(each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
     fn EnumChildWindows(parent: Handle, each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
@@ -61,6 +65,7 @@ unsafe extern "system" {
     fn GetWindowRect(window: Handle, rect: *mut Rect) -> i32;
     fn GetClientRect(window: Handle, rect: *mut Rect) -> i32;
     fn ClientToScreen(window: Handle, point: *mut Rect) -> i32;
+    fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
     fn PrintWindow(window: Handle, dc: Handle, flags: u32) -> i32;
     fn SendMessageTimeoutW(window: Handle, message: u32, w: usize, l: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
 }
@@ -119,6 +124,29 @@ impl App {
         unsafe { QueryInformationJobObject(self.job.as_raw_handle(), class, (&raw mut *info).cast(), size_of::<T>() as u32, null_mut()); }
     }
 
+    /// Its windows that are on the screen.
+    fn windows(&self) -> Vec<Handle> {
+        let ids = self.processes();
+        windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).collect()
+    }
+
+    /// Waits until it has started up and has nothing to do. Another copy started before that could take its place.
+    pub fn settle(&self) {
+        unsafe { WaitForInputIdle(self.child.as_raw_handle(), GIVE_UP.as_millis() as u32); }
+    }
+
+    /// Closes its windows as a click on the cross does, and waits until they are gone.
+    pub fn close(&self) -> Result<(), String> {
+        const CLOSE: u32 = 0x10;
+        for w in self.windows() { unsafe { PostMessageW(w, CLOSE, 0, 0); } }
+        let began = Instant::now();
+        while !self.windows().is_empty() {
+            if began.elapsed() > Duration::from_secs(5) { return Err("its window stays when it is closed".into()); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
     fn processes(&self) -> Vec<usize> {
         let mut ids = Ids { assigned: 0, listed: 0, ids: [0; 256] };
         self.ask(IDS, &mut ids);
@@ -133,14 +161,13 @@ impl App {
     }
 
     /// Since when one of its windows is on the screen with something drawn in it, and answers. `which` is the title of a
-    /// window, the class of a window or of a part inside one, or true for any window.
-    pub fn shows(&self, which: &J) -> Result<Option<Instant>, String> {
-        let ids = self.processes();
-        Ok(windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).find_map(|top| {
-            let Some(name) = which.str() else { return ready(top, top) };
-            if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { return ready(top, top); }
+    /// window, the class of a window or of a part inside one, or true for any window. `began` is when it was started.
+    pub fn shows(&self, which: &J, began: Instant) -> Result<Option<Instant>, String> {
+        Ok(self.windows().into_iter().find_map(|top| {
+            let Some(name) = which.str() else { return ready(top, top, began) };
+            if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { return ready(top, top, began); }
             let mut parts = windows(Some(top)).into_iter().filter(|w| unsafe { IsWindowVisible(*w) } != 0 && text(*w, GetClassNameW) == name);
-            parts.find_map(|part| ready(top, part))
+            parts.find_map(|part| ready(top, part, began))
         }))
     }
 }
@@ -197,18 +224,29 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
     String::from_utf16_lossy(&t[..n.max(0) as usize])
 }
 
-/// Since when it is ready. Windows hands over a picture only one to three frames after it is asked for, and that wait
-/// isn't the app's. A second picture tells how long it is now. It may also wait for an app that is busy again, so no more
-/// than three frames are taken off, and the time is never more than that too early.
-fn ready(top: Handle, part: Handle) -> Option<Instant> {
+/// Since when it is ready. A picture of a window comes one to three frames after it is asked for. So that one only proves
+/// that there is something to see, and the time is when the screen first showed it like that. It is asked for later, as
+/// asking holds Windows up. Without a screen to follow, it is the time of the picture: late, and never too early.
+fn ready(top: Handle, part: Handle, began: Instant) -> Option<Instant> {
+    screen::follow();
     let answer = || answers(top) && answers(part);
     if !answer() { return None; } // `drawn` waits for that thread
-    const FRAMES: Duration = Duration::from_millis(50);
     let asked = Instant::now();
-    if !drawn(top, part) || !answer() { return None; } // it may be busy again
+    std::thread::sleep(Duration::from_millis(50));
+    if !drawn(top, part) { return None; }
     let got = Instant::now();
-    drawn(top, part);
-    Some(asked.max(got - got.elapsed().min(FRAMES)))
+    if !answer() { return None; } // it may be busy again
+    std::thread::sleep(Duration::from_millis(30)); // until every picture so far is known here
+    Some(screen::same_since(&place(part)?, began, got).map_or(got, |t| t.max(asked)))
+}
+
+/// Where the inside of a window is on the screen, in real pixels.
+fn place(window: Handle) -> Option<Rect> {
+    const REAL_PIXELS: Handle = -4_isize as Handle;
+    let (mut size, mut at) = (Rect::default(), Rect::default());
+    unsafe { SetThreadDpiAwarenessContext(REAL_PIXELS); }
+    if unsafe { GetClientRect(window, &mut size) == 0 || ClientToScreen(window, &mut at) == 0 } { return None; }
+    Some(Rect { left: at.left, top: at.top, right: at.left + size.right, bottom: at.top + size.bottom })
 }
 
 /// Its thread takes messages, so a click or a key gets an answer.
@@ -353,7 +391,7 @@ mod tests {
             let began = Instant::now();
             let app = App::start(&words, &env).unwrap();
             while began.elapsed() < Duration::from_secs(2) {
-                if let Some(t) = app.shows(&which).unwrap() { return Some(t - began); }
+                if let Some(t) = app.shows(&which, began).unwrap() { return Some(t - began); }
                 std::thread::sleep(Duration::from_millis(2));
             }
             None

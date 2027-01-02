@@ -86,7 +86,9 @@ impl App {
         kb.sum::<f64>() / 1024.0
     }
 
-    pub fn shows(&self, _: &J) -> Result<Option<Instant>, String> { Err("only Windows can measure a window so far".into()) }
+    pub fn shows(&self, _: &J, _: Instant) -> Result<Option<Instant>, String> { Err("only Windows can measure a window so far".into()) }
+    pub fn settle(&self) {}
+    pub fn close(&self) -> Result<(), String> { Ok(()) }
 }
 
 impl Drop for App {

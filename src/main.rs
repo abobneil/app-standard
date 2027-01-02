@@ -26,6 +26,7 @@ appcheck.json:
    \"files\": [{\"path\": \"bin/app\", \"maxMb\": 5, \"selfContained\": true}]}
   window: true when the app is ready once a window shows something and answers (Windows only). A text instead of true names
   the window by its title or class, or a part inside it by its class.
+  resident: the command that leaves the app waiting in the background. Each start then only has to show its window.
   env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
 
@@ -75,6 +76,9 @@ fn load() -> Res<J> {
         let window = c.get("window");
         if !window.none() && (*window != J::Bool(true) && window.str().is_none_or(str::is_empty) || !c.get("ready").none()) {
             return Err(format!("{FILE}: check {}: window is true or a text, and not together with ready", c.get("name")));
+        }
+        if !c.get("resident").none() && (c.get("resident").items().is_empty() || window.none()) {
+            return Err(format!("{FILE}: check {}: resident is a list of words, and needs window", c.get("name")));
         }
         if c.get("run").items().is_empty() || c.get("run").items().iter().any(|a| a.str().is_none()) { return Err(format!("{FILE}: check {} needs run, a list of words", c.get("name"))); }
     }
@@ -156,7 +160,7 @@ fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
 fn looser(before: &J, now: &J) -> Vec<String> {
     let mut bad = Vec::new();
     if before.get("kind") != now.get("kind") { bad.push("kind changed".into()); }
-    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready", "window"][..]), ("files", "path", &["selfContained"][..])] {
+    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready", "window", "resident"][..]), ("files", "path", &["selfContained"][..])] {
         for b in before.get(list).items() {
             let what = b.get(id);
             let Some(n) = now.get(list).items().iter().find(|n| n.get(id) == what) else { bad.push(format!("{what} was removed")); continue };
