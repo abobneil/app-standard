@@ -24,6 +24,8 @@ appcheck.json:
    \"checks\": [{\"name\": \"help\", \"run\": [\"bin/app\", \"--help\"], \"maxMs\": 30, \"maxMb\": 10},
               {\"name\": \"server\", \"run\": [\"bin/server\", \"--port\", \"{port}\"], \"ready\": \"/\", \"maxMs\": 1000, \"maxMb\": 50}],
    \"files\": [{\"path\": \"bin/app\", \"maxMb\": 5, \"selfContained\": true}]}
+  window: true when the app is ready once a window shows something and answers (Windows only). A text instead of true names
+  the window by its title or class, or a part inside it by its class.
   env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
 
@@ -70,6 +72,10 @@ fn load() -> Res<J> {
         for key in ["maxMs", "maxMb"] {
             if c.get(key).num().is_none_or(|n| n <= 0.0) { return Err(format!("{FILE}: check {} needs {key}", c.get("name"))); }
         }
+        let window = c.get("window");
+        if !window.none() && (*window != J::Bool(true) && window.str().is_none_or(str::is_empty) || !c.get("ready").none()) {
+            return Err(format!("{FILE}: check {}: window is true or a text, and not together with ready", c.get("name")));
+        }
         if c.get("run").items().is_empty() || c.get("run").items().iter().any(|a| a.str().is_none()) { return Err(format!("{FILE}: check {} needs run, a list of words", c.get("name"))); }
     }
     for f in j.get("files").items() {
@@ -115,10 +121,10 @@ fn files(j: &J) -> Vec<String> {
     let mut bad = Vec::new();
     for f in j.get("files").items() {
         let path = f.get("path").to_string();
-        let Some((size, head)) = measure::size_and_head(&path) else { bad.push(format!("{path} is missing")); continue };
+        let Some((file, size)) = measure::find(&path) else { bad.push(format!("{path} is missing")); continue };
         let mb = size as f64 / 1_048_576.0;
         let max = limit(f, "maxMb");
-        let alone = !f.get("selfContained").truthy() || measure::self_contained(&head);
+        let alone = !f.get("selfContained").truthy() || measure::self_contained(file);
         println!("{} {path}: {mb:.1} MB of {max}{}", if mb <= max && alone { "ok  " } else { "OVER" }, if alone { "" } else { ", and it needs other files to start" });
         if mb > max { bad.push(format!("{path} is over its size limit")); }
         if !alone { bad.push(format!("{path} is not self-contained")); }
@@ -150,7 +156,7 @@ fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
 fn looser(before: &J, now: &J) -> Vec<String> {
     let mut bad = Vec::new();
     if before.get("kind") != now.get("kind") { bad.push("kind changed".into()); }
-    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready"][..]), ("files", "path", &["selfContained"][..])] {
+    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready", "window"][..]), ("files", "path", &["selfContained"][..])] {
         for b in before.get(list).items() {
             let what = b.get(id);
             let Some(n) = now.get(list).items().iter().find(|n| n.get(id) == what) else { bad.push(format!("{what} was removed")); continue };
@@ -198,7 +204,7 @@ fn record() -> Res<bool> {
     let mut files = j.get("files").items().to_vec();
     for f in &mut files {
         let path = f.get("path").to_string();
-        let mb = measure::size_and_head(&path).ok_or(format!("{path} is missing"))?.0 as f64 / 1_048_576.0;
+        let mb = measure::find(&path).ok_or(format!("{path} is missing"))?.1 as f64 / 1_048_576.0;
         let new = (mb * 1.25).ceil().max(1.0);
         if new < limit(f, "maxMb") || first { set(f, "maxMb", J::from(new)); }
         println!("{path}: {mb:.1} MB. Limit: {} MB", f.get("maxMb"));
@@ -230,8 +236,11 @@ fn init(kind: &str) -> Res<bool> {
     if Path::new(FILE).exists() {
         println!("{FILE} is already here.");
     } else {
-        let ready = if matches!(kind, "web" | "service") { ", \"ready\": \"/\"" } else { "" };
-        let run = if ready.is_empty() { "\"bin/app\", \"--help\"" } else { "\"bin/app\", \"--port\", \"{port}\"" };
+        let (run, ready) = match kind {
+            "web" | "service" => (r#""bin/app", "--port", "{port}""#, r#", "ready": "/""#),
+            "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "window": true"#),
+            _ => (r#""bin/app", "--help""#, ""),
+        };
         write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{ready}, \"maxMs\": {ms}, \"maxMb\": 50 }}\n  ]\n}}\n"))?;
         println!("Next: put this app's real command in {FILE}.");
     }

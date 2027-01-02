@@ -7,7 +7,7 @@ description: The owner's standard for how every app is built (instant start, one
 
 Read `STANDARD.md` first. On the fleet it is `/BigData/fleet/projects/app-standard/STANDARD.md`. Elsewhere it is https://github.com/abobneil/app-standard/blob/main/STANDARD.md. Follow it, and don't copy its text into projects.
 
-`appcheck` is at `/BigData/fleet/tools/appcheck/bin/appcheck` on the fleet. Elsewhere, clone the repository and run `./build.sh`. It runs on 64-bit Linux. On another system, follow the standard by hand and say in the pull request what was not measured.
+`appcheck` is at `/BigData/fleet/tools/appcheck/bin/appcheck` on the fleet. Elsewhere, take `appcheck` (64-bit Linux) or `appcheck.exe` (Windows) from https://github.com/abobneil/app-standard/releases. On another system, follow the standard by hand and say in the pull request what was not measured.
 
 ## New app
 
@@ -28,4 +28,14 @@ Do this when the owner asks for it, or as its own pull request. Run `appcheck in
 
 Never raise a limit, drop a check or change what it measures. If a limit is truly wrong, tell the owner why and let them merge it.
 
-What `appcheck` can't measure yet: how fast a window appears, and how fast a click gets a response. For a desktop or web app, measure those by hand and put the numbers in the pull request.
+## Windows apps
+
+- Give a desktop app a check with `"window": "<title of its main window>"`, so it is measured until that window shows something and answers. `true` takes any window, and then a splash screen or the app's own error message counts too.
+- If the real content comes later, such as a web page inside the window, or the app draws its own title bar, add a second check that names the part with the content by its window class. WPF's class names change with every start, so use titles there.
+- It needs a signed-in desktop. Fleet's Windows machines and GitHub's have one.
+- It starts the real app and ends it by force, up to 16 times for each check. Run it in a test machine, not where the owner's own copy and data are.
+- Know the machine's own floor before you judge a number. With nothing to do at all, a command takes about 10 ms on GitHub's Windows machine and 20 to 30 ms on Fleet's, and a window about 60 ms on both. When an app is over the standard's limit only because of that, say so in `over`.
+- `selfContained` can't see inside a .NET single file. Publish with `IncludeNativeLibrariesForSelfExtract`, or it may still need DLLs beside it.
+- Memory on Windows is what all of the app's processes asked for together. Don't compare it with a number from Linux.
+
+What `appcheck` can't measure yet: how fast a window appears on Linux, and how fast a click gets a response anywhere. Measure those by hand and put the numbers in the pull request.
