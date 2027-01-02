@@ -250,7 +250,7 @@ fn init(kind: &str) -> Res<bool> {
             "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "resident": ["bin/app", "--background"], "window": true"#),
             _ => (r#""bin/app", "--help""#, ""),
         };
-        let first = if more.contains("resident") { ",\n    { \"name\": \"the very first start\", \"run\": [\"bin/app\"], \"window\": true, \"maxMs\": 100, \"maxMb\": 50, \"over\": \"Windows needs about 50 ms for any new window\" }" } else { "" };
+        let first = if more.contains("resident") { ",\n    { \"name\": \"the very first start\", \"run\": [\"bin/app\"], \"window\": true, \"maxMs\": 150, \"maxMb\": 50, \"over\": \"Windows needs 50 ms or more for any new window\" }" } else { "" };
         write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{more}, \"maxMs\": {ms}, \"maxMb\": 50 }}{first}\n  ]\n}}\n"))?;
         println!("Next: put this app's real command in {FILE}.");
     }
