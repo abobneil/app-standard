@@ -34,7 +34,7 @@ Never raise a limit, drop a check or change what it measures. If a limit is trul
 - If the real content comes later, such as a web page inside the window, or the app draws its own title bar, add a second check that names the part with the content by its window class. WPF's class names change with every start, so use titles there.
 - It needs a signed-in desktop. Fleet's Windows machines and GitHub's have one.
 - It starts the real app and ends it by force, up to 16 times for each check. Run it in a test machine, not where the owner's own copy and data are.
-- Know the machine's own floor before you judge a number. With nothing to do at all, a command takes about 10 ms on GitHub's Windows machine and 30 ms on Fleet's, and a window 60 to 95 ms on both. When an app is over the standard's limit only because of that, say so in `over`.
+- Know the machine's own floor before you judge a number. With nothing to do at all, a command takes about 10 ms on GitHub's Windows machine and 20 to 30 ms on Fleet's, and a window about 60 ms on both. When an app is over the standard's limit only because of that, say so in `over`.
 - `selfContained` can't see inside a .NET single file. Publish with `IncludeNativeLibrariesForSelfExtract`, or it may still need DLLs beside it.
 - Memory on Windows is what all of the app's processes asked for together. Don't compare it with a number from Linux.
 
