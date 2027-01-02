@@ -19,9 +19,6 @@ type Handle = *mut c_void;
 #[derive(Default)]
 struct Limits { times: [i64; 2], flags: u32, working_set: [usize; 2], active: u32, affinity: usize, classes: [u32; 2], io: [u64; 6], memory: [usize; 2], peak_process: usize, peak_job: usize }
 #[repr(C)]
-#[derive(Default)]
-struct Accounting { times: [i64; 4], faults: u32, processes: u32, active: u32, terminated: u32 }
-#[repr(C)]
 struct Ids { assigned: u32, listed: u32, ids: [usize; 256] }
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
@@ -30,7 +27,6 @@ struct Rect { left: i32, top: i32, right: i32, bottom: i32 }
 #[derive(Default)]
 struct Bitmap { size: u32, width: i32, height: i32, planes: u16, bits: u16, rest: [u32; 7] }
 
-const ACCOUNTING: i32 = 1;
 const IDS: i32 = 3;
 const LIMITS: i32 = 9;
 const KILL_ON_CLOSE: u32 = 0x2000;
@@ -124,6 +120,12 @@ impl App {
         unsafe { QueryInformationJobObject(self.job.as_raw_handle(), class, (&raw mut *info).cast(), size_of::<T>() as u32, null_mut()); }
     }
 
+    fn processes(&self) -> Vec<usize> {
+        let mut ids = Ids { assigned: 0, listed: 0, ids: [0; 256] };
+        self.ask(IDS, &mut ids);
+        ids.ids[..(ids.listed as usize).min(256)].to_vec()
+    }
+
     /// The most memory all of its processes together have asked Windows for at one moment.
     pub fn mb(&self) -> f64 {
         let mut limits = Limits::default();
@@ -134,9 +136,7 @@ impl App {
     /// Since when one of its windows is on the screen with something drawn in it, and answers. `which` is the title of a
     /// window, the class of a window or of a part inside one, or true for any window.
     pub fn shows(&self, which: &J) -> Result<Option<Instant>, String> {
-        let mut ids = Ids { assigned: 0, listed: 0, ids: [0; 256] };
-        self.ask(IDS, &mut ids);
-        let ids = &ids.ids[..(ids.listed as usize).min(256)];
+        let ids = self.processes();
         Ok(windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).find_map(|top| {
             let Some(name) = which.str() else { return ready(top, top) };
             if [text(top, InternalGetWindowText), text(top, GetClassNameW)].iter().any(|t| t == name) { return ready(top, top); }
@@ -147,17 +147,22 @@ impl App {
 }
 
 impl Drop for App {
-    /// Comes back when all of it is gone, so that the next start finds no file or profile still in use.
+    /// Comes back when all of it is gone, so that the next start finds no file or profile still in use. The job counts a
+    /// process as gone while it is still closing its files, so the processes themselves are waited for.
     fn drop(&mut self) {
+        let all: Vec<_> = self.processes().into_iter().filter_map(|id| open(WAIT, id)).collect();
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1); }
         let began = Instant::now();
-        loop {
-            let mut a = Accounting::default();
-            self.ask(ACCOUNTING, &mut a);
-            if a.active == 0 || began.elapsed() > Duration::from_secs(5) { break; }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        for p in all { unsafe { WaitForSingleObject(p.as_raw_handle(), Duration::from_secs(5).saturating_sub(began.elapsed()).as_millis() as u32); } }
     }
+}
+
+const WAIT: u32 = 0x10_0000;
+const ASK: u32 = 0x400;
+
+fn open(rights: u32, process: usize) -> Option<OwnedHandle> {
+    let p = unsafe { OpenProcess(rights, 0, process as u32) };
+    (!p.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(p) })
 }
 
 /// `list` is the vector that `windows` below hands over.
@@ -204,11 +209,7 @@ fn ready(top: Handle, part: Handle) -> Option<Instant> {
 
 /// Its app has drawn what it had to draw, and waits for a key or a click.
 fn idle(window: Handle) -> bool {
-    const ASK_AND_WAIT: u32 = 0x10_0400;
-    let process = unsafe { OpenProcess(ASK_AND_WAIT, 0, owner(window) as u32) };
-    if process.is_null() { return false; }
-    let process = unsafe { OwnedHandle::from_raw_handle(process) };
-    unsafe { WaitForInputIdle(process.as_raw_handle(), 50) == 0 }
+    open(ASK | WAIT, owner(window)).is_some_and(|p| unsafe { WaitForInputIdle(p.as_raw_handle(), 50) == 0 })
 }
 
 /// Its thread takes messages, so a click or a key gets an answer.
