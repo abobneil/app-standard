@@ -2,7 +2,7 @@
 //! interfaces are plain tables of functions, called here by their place in the table.
 use crate::measure::system::{Handle, Rect};
 use std::collections::VecDeque;
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
@@ -23,12 +23,10 @@ struct Mapped { bytes: *const u8, row: u32, depth: u32 }
 #[derive(Default)]
 struct Frame { shown: i64, mouse: i64, rest: [u32; 8] }
 
-#[link(name = "d3d11", kind = "raw-dylib")]
-unsafe extern "system" {
-    fn D3D11CreateDevice(adapter: Handle, kind: u32, software: Handle, flags: u32, levels: Handle, count: u32, sdk: u32, device: *mut Handle, level: Handle, context: *mut Handle) -> i32;
-}
 #[link(name = "kernel32", kind = "raw-dylib")]
 unsafe extern "system" {
+    fn LoadLibraryA(name: *const c_char) -> Handle;
+    fn GetProcAddress(library: Handle, name: *const c_char) -> Handle;
     fn QueryPerformanceCounter(ticks: *mut i64) -> i32;
     fn QueryPerformanceFrequency(ticks: *mut i64) -> i32;
 }
@@ -53,11 +51,16 @@ struct Screen { device: Com, context: Com, duplication: Com }
 fn duplicate() -> Option<Screen> {
     const HARDWARE: u32 = 1;
     const SDK: u32 = 7;
+    type Create = extern "system" fn(Handle, u32, Handle, u32, Handle, u32, u32, *mut Handle, Handle, *mut Handle) -> i32;
     type Make = extern "system" fn(Handle, *mut Handle) -> i32;
     type Pick = extern "system" fn(Handle, u32, *mut Handle) -> i32;
     type Duplicate = extern "system" fn(Handle, Handle, *mut Handle) -> i32;
     let mut context = null_mut();
-    let device = Com::made(|m| unsafe { D3D11CreateDevice(null_mut(), HARDWARE, null_mut(), 0, null_mut(), 0, SDK, m, null_mut(), &mut context) })?;
+    // Loaded only here, so that a check without a window doesn't wait for it.
+    let create = unsafe { GetProcAddress(LoadLibraryA(c"d3d11.dll".as_ptr()), c"D3D11CreateDevice".as_ptr()) };
+    if create.is_null() { return None; }
+    let create = unsafe { std::mem::transmute::<Handle, Create>(create) };
+    let device = Com::made(|m| create(null_mut(), HARDWARE, null_mut(), 0, null_mut(), 0, SDK, m, null_mut(), &mut context))?;
     let context = Com(context);
     let dxgi = device.as_a(&DXGI_DEVICE)?;
     let adapter = Com::made(|m| unsafe { dxgi.at::<Make>(7)(dxgi.0, m) })?;
@@ -68,15 +71,21 @@ fn duplicate() -> Option<Screen> {
 
 /// Every second pixel of every second row: enough to tell pictures apart.
 const STEP: usize = 2;
-struct Picture { shown: Instant, width: usize, pixels: Vec<u32> }
+/// Of a color without the fourth byte, which has no meaning on a screen.
+pub const COLOR: u32 = 0xff_ffff;
+pub struct Picture { pub width: usize, pub pixels: Vec<u32> }
 
-static PICTURES: Mutex<VecDeque<Picture>> = Mutex::new(VecDeque::new());
+/// Each with the time it was shown.
+static PICTURES: Mutex<VecDeque<(Instant, Picture)>> = Mutex::new(VecDeque::new());
 const KEPT: usize = 16;
 
 /// Follows the screen from the first call on.
 pub fn follow() {
     static STARTED: Once = Once::new();
-    STARTED.call_once(|| { std::thread::spawn(|| while let Some(screen) = duplicate() { screen.read(); }); });
+    STARTED.call_once(|| { std::thread::spawn(|| loop {
+        if let Some(screen) = duplicate() { screen.read(); }
+        std::thread::sleep(Duration::from_secs(1)); // it can be refused for a while, and asking costs the app time
+    }); });
 }
 
 impl Screen {
@@ -99,10 +108,10 @@ impl Screen {
                 let mut now = 0;
                 unsafe { QueryPerformanceCounter(&mut now); }
                 let shown = Instant::now() - Duration::from_secs_f64((now - frame.shown).max(0) as f64 / ticks as f64);
-                let (width, pixels) = self.pixels(&picture.as_a(&D3D11_TEXTURE)?, &mut copy)?;
+                let picture = self.pixels(&picture.as_a(&D3D11_TEXTURE)?, &mut copy)?;
                 let mut kept = PICTURES.lock().unwrap();
                 if kept.len() == KEPT { kept.pop_front(); }
-                kept.push_back(Picture { shown, width, pixels });
+                kept.push_back((shown, picture));
             }
             drop(picture);
             done(d.0);
@@ -110,7 +119,7 @@ impl Screen {
     }
 
     /// The graphics card's picture, by way of a copy that the processor can read.
-    fn pixels(&self, picture: &Com, copy: &mut Option<(Com, Texture)>) -> Option<(usize, Vec<u32>)> {
+    fn pixels(&self, picture: &Com, copy: &mut Option<(Com, Texture)>) -> Option<Picture> {
         type Describe = extern "system" fn(Handle, *mut Texture);
         type Create = extern "system" fn(Handle, *const Texture, *const c_void, *mut Handle) -> i32;
         type Copy = extern "system" fn(Handle, Handle, Handle);
@@ -131,32 +140,37 @@ impl Screen {
             c.at::<Copy>(47)(c.0, copy.0, picture.0);
             if c.at::<Map>(14)(c.0, copy.0, 0, READ, 0, &mut map) < 0 { return None; }
             let row = |y: usize| std::slice::from_raw_parts(map.bytes.add(y * map.row as usize).cast::<u32>(), kind.width as usize);
-            let pixels = (0..kind.height as usize).step_by(STEP).flat_map(|y| row(y).iter().step_by(STEP).copied()).collect();
+            let pixels = (0..kind.height as usize).step_by(STEP).flat_map(|y| row(y).iter().step_by(STEP).map(|p| p & COLOR)).collect();
             c.at::<Unmap>(15)(c.0, copy.0, 0);
-            Some(((kind.width as usize).div_ceil(STEP), pixels))
+            Some(Picture { width: (kind.width as usize).div_ceil(STEP), pixels })
         }
     }
 }
 
-/// Since when `place` has looked as it did at `until`, seen from `from` on. Nine tenths of it must be
+/// Since when the screen has shown `seen` at `place`, if it does, looking back no further than `from`. Nine tenths must be
 /// the same, so that a blinking cursor or a clock doesn't matter, and also nine tenths of what stands out from its most
 /// common color, so that a few words on an empty page do.
-pub fn same_since(place: &Rect, from: Instant, until: Instant) -> Option<Instant> {
+pub fn shown_since(place: &Rect, seen: &Picture, from: Instant) -> Option<Instant> {
+    let size = [place.right - place.left, place.bottom - place.top].map(|n| n as usize);
+    if size != [seen.width, seen.pixels.len() / seen.width] { return None; } // Windows stretches it
     let kept = PICTURES.lock().unwrap();
-    let mut back = kept.iter().rev().skip_while(|p| p.shown > until).take_while(|p| p.shown >= from);
-    let last = back.next()?;
-    let (height, step) = (last.pixels.len() / last.width, STEP as i32);
-    let side = |a: i32, most: usize| (a.max(0) / step) as usize..most;
-    let inside = |p: &usize| ((p % last.width) as i32) < place.right / step && ((p / last.width) as i32) < place.bottom / step;
-    let all: Vec<usize> = side(place.top, height).flat_map(|y| side(place.left, last.width).map(move |x| y * last.width + x)).filter(inside).collect();
-    let mut colors: Vec<u32> = all.iter().map(|p| last.pixels[*p]).collect();
+    let last = &kept.back()?.1;
+    let (width, height) = (last.width, last.pixels.len() / last.width);
+    // The place of a pixel in a picture of the screen, and its color.
+    let all: Vec<(usize, u32)> = (0..width * height).filter_map(|i| {
+        let [x, y] = [(i % width, place.left), (i / width, place.top)].map(|(n, start)| usize::try_from((n * STEP) as i32 - start).ok());
+        let (x, y) = (x.filter(|x| *x < size[0])?, y.filter(|y| *y < size[1])?);
+        Some((i, seen.pixels[y * seen.width + x]))
+    }).collect();
+    let mut colors: Vec<u32> = all.iter().map(|p| p.1).collect();
     colors.sort_unstable();
     let ground = colors.chunk_by(|a, b| a == b).max_by_key(|c| c.len())?[0];
-    let content: Vec<usize> = all.iter().copied().filter(|p| last.pixels[*p] != ground).collect();
+    let content: Vec<(usize, u32)> = all.iter().copied().filter(|p| p.1 != ground).collect();
     if content.is_empty() { return None; }
-    let most = |p: &Picture, of: &[usize]| of.iter().filter(|i| p.pixels[**i] == last.pixels[**i]).count() * 10 >= of.len() * 9;
-    let same = |p: &&Picture| p.pixels.len() == last.pixels.len() && most(p, &content) && most(p, &all);
-    Some(back.take_while(same).last().unwrap_or(last).shown)
+    let most = |p: &Picture, of: &[(usize, u32)]| of.iter().filter(|(i, color)| p.pixels[*i] == *color).count() * 10 >= of.len() * 9;
+    let same = |p: &&(Instant, Picture)| p.1.pixels.len() == last.pixels.len() && most(&p.1, &content) && most(&p.1, &all);
+    let back = kept.iter().rev().take_while(|p| p.0 >= from).skip_while(|p| !same(p));
+    back.take_while(same).last().map(|p| p.0)
 }
 
 const _: () = assert!(size_of::<Frame>() == 48);

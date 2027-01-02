@@ -126,7 +126,7 @@ impl App {
     }
 
     /// Its windows that are on the screen.
-    fn windows(&self) -> Vec<Handle> {
+    pub fn windows(&self) -> Vec<Handle> {
         let ids = self.processes();
         windows(None).into_iter().filter(|w| ids.contains(&owner(*w)) && on_screen(*w)).collect()
     }
@@ -225,21 +225,30 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
     String::from_utf16_lossy(&t[..n.max(0) as usize])
 }
 
-/// Since when it is ready. A picture of a window comes one to three frames after it is asked for. So that one only proves
-/// that there is something to see, and the time is when the screen first showed it like that. It is asked for later, as
-/// asking holds Windows up. Without a screen to follow, it is the time of the picture: late, and never too early.
+/// Since when it is ready: it shows something, it answers, and the screen has had that picture since. Asking Windows for the
+/// picture of a window holds it up, so that comes later and only proves what there was to see. When the screen doesn't show
+/// that picture, or can't be followed, the time is that of the asking: late, and never too early.
 fn ready(top: Handle, part: Handle, began: Instant) -> Option<Instant> {
     const LOOK: Duration = Duration::from_millis(50);
+    const SLOW: Duration = Duration::from_millis(50); // the standard's limit for an answer
     screen::follow();
-    let answer = || answers(top) && answers(part);
-    if !answer() { return None; } // `drawn` waits for that thread
+    let answer = || {
+        let asked = Instant::now();
+        (answers(top) && answers(part)).then(|| asked.elapsed() > SLOW)
+    };
+    answer()?; // `drawn` waits for that thread
+    let first = Instant::now();
+    let mut usable = first;
+    while first.elapsed() < LOOK {
+        std::thread::sleep(Duration::from_millis(5));
+        if answer()? { usable = Instant::now(); } // busy until now
+    }
     let asked = Instant::now();
-    std::thread::sleep(LOOK);
-    if !drawn(top, part) { return None; }
+    let seen = drawn(top, part)?;
     let got = Instant::now();
-    if !answer() { return None; } // it may be busy again
+    if answer()? || got - asked > SLOW * 2 { usable = Instant::now(); }
     std::thread::sleep(LOOK); // what was drawn just now may not be on the screen yet
-    Some(screen::same_since(&place(part)?, began, Instant::now()).map_or(got, |t| t.max(asked)))
+    Some(screen::shown_since(&place(part)?, &seen, began).unwrap_or(got).max(usable))
 }
 
 /// Where the inside of a window is on the screen, in real pixels.
@@ -257,30 +266,29 @@ fn answers(window: Handle) -> bool {
     unsafe { SendMessageTimeoutW(window, 0, 0, 0, IF_NOT_HUNG, 100, &mut 0) != 0 }
 }
 
-/// More than one color inside `part`, as Windows shows the window `top`. An empty window has one.
-fn drawn(top: Handle, part: Handle) -> bool {
+/// What Windows shows inside `part` of the window `top`, if that is more than one color. An empty window has one.
+fn drawn(top: Handle, part: Handle) -> Option<screen::Picture> {
     const AS_SHOWN: u32 = 2;
     unsafe { SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(top)); } // sizes as the app itself knows them
     let (mut all, mut size, mut at) = (Rect::default(), Rect::default(), Rect::default());
-    if unsafe { GetWindowRect(top, &mut all) == 0 || GetClientRect(part, &mut size) == 0 || ClientToScreen(part, &mut at) == 0 } { return false; }
+    if unsafe { GetWindowRect(top, &mut all) == 0 || GetClientRect(part, &mut size) == 0 || ClientToScreen(part, &mut at) == 0 } { return None; }
     let (width, height) = (all.right - all.left, all.bottom - all.top);
     let (x, y) = (at.left - all.left, at.top - all.top);
     let (x0, x1) = (x.clamp(0, width) as usize, (x + size.right).clamp(0, width) as usize);
     let (y0, y1) = (y.clamp(0, height) as usize, (y + size.bottom).clamp(0, height) as usize);
-    if x0 >= x1 || y0 >= y1 { return false; }
+    if x0 >= x1 || y0 >= y1 { return None; }
     let info = Bitmap { size: 40, width, height: -height, planes: 1, bits: 32, ..Default::default() };
     let mut pixels = null_mut();
     unsafe {
         let dc = CreateCompatibleDC(null_mut());
         let bitmap = CreateDIBSection(dc, &info, 0, &mut pixels, null_mut(), 0);
-        let mut found = false;
+        let mut found = None;
         if !bitmap.is_null() {
             let old = SelectObject(dc, bitmap);
             if PrintWindow(top, dc, AS_SHOWN) != 0 {
                 let pixels = std::slice::from_raw_parts(pixels, width as usize * height as usize);
-                let mut inside = pixels.chunks(width as usize).take(y1).skip(y0).flat_map(|row| &row[x0..x1]).map(|p| p & 0xff_ffff);
-                let first = inside.next();
-                found = inside.any(|p| Some(p) != first);
+                let inside: Vec<u32> = pixels.chunks(width as usize).take(y1).skip(y0).flat_map(|row| &row[x0..x1]).map(|p| p & screen::COLOR).collect();
+                if inside.iter().any(|p| *p != inside[0]) { found = Some(screen::Picture { width: x1 - x0, pixels: inside }); }
             }
             SelectObject(dc, old);
             DeleteObject(bitmap);

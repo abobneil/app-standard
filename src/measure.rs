@@ -1,4 +1,4 @@
-//! Starts an app again and again, and takes the time that nearly all starts keep to and the most memory it held.
+//! Starts an app again and again, and takes the time that counts of all its starts and the most memory it held.
 use crate::json::J;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -16,7 +16,8 @@ const LAUNCHES: usize = 20;
 /// A server or a window starts slower, so it is started fewer times.
 const SLOW_LAUNCHES: usize = 5;
 /// How long an app that waits in the background needs to show its window depends on luck: a click just before the screen's
-/// next picture is seen up to 17 ms sooner than one just after it. So it is started more often, and the middle one counts.
+/// next picture is seen up to 17 ms sooner than one just after it. So it is started more often, and the middle one counts, or half
+/// of what nine in ten keep to, if that is more: an app that is often much slower doesn't pass.
 /// The starts are spread evenly over those 17 ms: closing a window keeps step with the screen, and so would they.
 const REVEALS: usize = 21;
 /// A busy machine can spoil a round, and a slow app can't get lucky in one: the best round counts.
@@ -33,6 +34,7 @@ pub fn check(c: &J) -> Result<Measured, String> {
     let (words, resident) = (list("run"), list("resident"));
     let max = c.get("maxMs").num().unwrap_or(0.0);
     let (ready, window) = (c.get("ready").str(), c.get("window"));
+    if cfg!(unix) && window.truthy() { return Err(format!("{name}: only Windows can measure a window so far")); }
     let fail = |e: String| format!("{name}: {e}");
     let mut waiting = if resident.is_empty() { None } else { Some(App::start(&resident, c.get("env"), GIVE_UP * 20).map_err(fail)?) };
     if let Some(app) = &waiting { app.settle(); }
@@ -42,10 +44,10 @@ pub fn check(c: &J) -> Result<Measured, String> {
         None if window.truthy() => until(&words, c.get("env"), NO_WINDOW, |app, began| app.shows(window, began)),
         None => command(&words, c.get("env"), c.get("exit").num().unwrap_or(0.0) as i32),
     };
-    let (launches, percent) = match (ready.is_some() || window.truthy(), resident.is_empty()) {
-        (false, _) => (LAUNCHES, 95),
-        (true, true) => (SLOW_LAUNCHES, 95),
-        (true, false) => (REVEALS, 50),
+    let launches = match (ready.is_some() || window.truthy(), resident.is_empty()) {
+        (false, _) => LAUNCHES,
+        (true, true) => SLOW_LAUNCHES,
+        (true, false) => REVEALS,
     };
     once().map_err(fail)?; // the first start fills the disk cache
     let mut best = Measured { ms: f64::INFINITY, mb: 0.0 };
@@ -58,7 +60,7 @@ pub fn check(c: &J) -> Result<Measured, String> {
             all.push(m.ms);
             best.mb = best.mb.max(m.mb);
         }
-        best.ms = best.ms.min(percentile(&mut all, percent));
+        best.ms = best.ms.min(if resident.is_empty() { percentile(&mut all, 95) } else { percentile(&mut all, 50).max(percentile(&mut all, 90) / 2.0) });
         if best.ms <= max { break; }
     }
     Ok(best)
@@ -93,6 +95,7 @@ fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
 
 /// A start of an app that already waits in the background: `app` shows its window, and closing that leaves `app` running.
 fn reveal(app: &mut App, words: &[String], env: &J, window: &J) -> Result<Measured, String> {
+    if !app.windows().is_empty() { return Err("its window is on the screen before the click".into()); }
     let began = Instant::now();
     let _start = App::start(words, env, GIVE_UP)?;
     loop {

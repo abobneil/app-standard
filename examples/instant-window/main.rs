@@ -4,6 +4,8 @@
 //! this app makes its window once, when the user signs in (`instant-window --background`), and keeps it ready with all
 //! that is in it. "Cloaked" means that Windows draws it as always but doesn't show it. A click starts a second copy, which
 //! only says "show it" to the first and ends. Closing the window cloaks it again. It waits in about 2 MB of memory.
+//! `instant-window --quit` ends it. Left to the real app: an installer or a setting that starts it at sign-in, and a menu
+//! or an icon to quit it with.
 #![windows_subsystem = "windows"]
 #![cfg_attr(not(windows), allow(unused))]
 
@@ -39,6 +41,8 @@ mod app {
         fn AllowSetForegroundWindow(process: u32) -> i32;
         fn PostMessageW(window: Handle, message: u32, w: usize, l: isize) -> i32;
         fn ShowWindow(window: Handle, how: i32) -> i32;
+        fn SetWindowPos(window: Handle, below: Handle, x: i32, y: i32, w: i32, h: i32, how: u32) -> i32;
+        fn SetProcessDpiAwarenessContext(how: Handle) -> i32;
         fn IsIconic(window: Handle) -> i32;
         fn SetForegroundWindow(window: Handle) -> i32;
         fn SetTimer(window: Handle, id: usize, ms: u32, call: Handle) -> usize;
@@ -46,6 +50,10 @@ mod app {
         fn LoadCursorW(app: Handle, name: usize) -> Handle;
         fn BeginPaint(window: Handle, paint: *mut Paint) -> Handle;
         fn EndPaint(window: Handle, paint: *const Paint) -> i32;
+    }
+    #[link(name = "kernel32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn CreateMutexW(security: Handle, mine: i32, name: *const u16) -> Handle;
     }
     #[link(name = "gdi32", kind = "raw-dylib")]
     unsafe extern "system" {
@@ -58,13 +66,14 @@ mod app {
 
     const NAME: &str = "InstantWindow";
     const SHOW: u32 = 0x8001;
+    const QUIT: u32 = 0x8002;
     const CLOSE: u32 = 0x10;
     const PAINT: u32 = 0xf;
     const TIMER: u32 = 0x113;
     const KEYBOARD: usize = 1;
 
     const HIDDEN: i32 = 0;
-    const SHOWN: i32 = 4; // without taking the keyboard
+    const SHOWN: i32 = 8; // as it was, without taking the keyboard
     const RESTORED: i32 = 9;
 
     fn wide(text: &str) -> Vec<u16> { text.encode_utf16().chain([0]).collect() }
@@ -80,8 +89,11 @@ mod app {
         unsafe { KillTimer(window, KEYBOARD); ShowWindow(window, HIDDEN); ShowWindow(window, SHOWN); }
     }
 
-    /// First the picture, and the keyboard a moment later: taking both at once holds the picture up by 3 ms.
+    /// First the picture, above all others, and the keyboard a moment later: taking both at once holds the picture up.
     fn show(window: Handle) {
+        const ABOVE: Handle = null_mut();
+        const ONLY_THAT: u32 = 0x13; // no other place or size, and not the keyboard
+        unsafe { SetWindowPos(window, ABOVE, 0, 0, 0, 0, ONLY_THAT); }
         cloak(window, false);
         unsafe {
             if IsIconic(window) != 0 { ShowWindow(window, RESTORED); }
@@ -93,6 +105,7 @@ mod app {
         match message {
             SHOW => show(window),
             CLOSE => put_away(window),
+            QUIT => std::process::exit(0),
             TIMER => unsafe { KillTimer(window, KEYBOARD); SetForegroundWindow(window); },
             PAINT => unsafe {
                 let mut paint = Paint { dc: null_mut(), rest: [0; 8] };
@@ -106,18 +119,38 @@ mod app {
         0
     }
 
-    pub fn main() {
-        let name = wide(NAME);
-        let background = std::env::args().any(|a| a == "--background");
+    /// Says it to the copy that is already there, if there is one.
+    fn told(message: u32) -> bool {
         unsafe {
-            let first = FindWindowW(name.as_ptr(), null());
-            if !first.is_null() {
-                let mut process = 0;
-                GetWindowThreadProcessId(first, &mut process);
-                AllowSetForegroundWindow(process); // only the app that was clicked may hand on the keyboard
-                if !background { PostMessageW(first, SHOW, 0, 0); }
+            let first = FindWindowW(wide(NAME).as_ptr(), null());
+            if first.is_null() { return false; }
+            let mut process = 0;
+            GetWindowThreadProcessId(first, &mut process);
+            AllowSetForegroundWindow(process); // only the app that was clicked may hand on the keyboard
+            PostMessageW(first, message, 0, 0);
+            true
+        }
+    }
+
+    pub fn main() {
+        let word = std::env::args().nth(1).unwrap_or_default();
+        let background = word == "--background";
+        if word == "--quit" { told(QUIT); return; }
+        if !background && told(SHOW) { return; }
+        let name = wide(NAME);
+        unsafe {
+            const THERE_IS_ONE: i32 = 183;
+            CreateMutexW(null_mut(), 0, name.as_ptr()); // Windows lets go of it when this copy ends
+            if std::io::Error::last_os_error().raw_os_error() == Some(THERE_IS_ONE) {
+                // Another copy is just starting and has no window yet.
+                for _ in 0..200 {
+                    if background || told(SHOW) { return; }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
                 return;
             }
+            const SHARP_TEXT: Handle = -5_isize as Handle; // also on a screen that enlarges everything
+            SetProcessDpiAwarenessContext(SHARP_TEXT);
             const ARROW: usize = 32512;
             const WHITE: Handle = 6 as Handle;
             const ORDINARY: u32 = 0x00cf_0000;

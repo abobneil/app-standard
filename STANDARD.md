@@ -14,7 +14,7 @@ This applies to every app: new or existing, in any repository, on any machine, w
 - Measure the release build, 20 launches or more. The 95th percentile counts. A server or a window is launched 5 times, and the slowest counts.
 - A window is usable when it shows something and answers a click. An empty frame doesn't count.
 - Windows itself needs about 50 ms to make and show any new window. So a Windows desktop app starts when the user signs in and waits with its window ready but unseen, and a click only shows it. That click has the 30 ms limit. The very first start is measured too, with a limit of its own.
-- Such a click is measured 21 times and the middle one counts, because where it falls between two pictures of the screen is luck, worth up to 17 ms.
+- Such a click is measured 21 times and the middle one counts, because where it falls between two pictures of the screen is luck, worth up to 17 ms. Nine in ten must be within twice the limit.
 - Slow work may take longer, but the app shows at once that it started.
 - Every app has a memory limit too, set from its first measured release.
 

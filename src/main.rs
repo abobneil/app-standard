@@ -26,7 +26,7 @@ appcheck.json:
    \"files\": [{\"path\": \"bin/app\", \"maxMb\": 5, \"selfContained\": true}]}
   window: true when the app is ready once a window shows something and answers (Windows only). A text instead of true names
   the window by its title or class, or a part inside it by its class.
-  resident: the command that leaves the app waiting in the background. Each start then only has to show its window.
+  resident: with window, the command that leaves the app waiting in the background. Each start then only has to show its window.
     Another check must measure the very first start.
   env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
@@ -245,12 +245,13 @@ fn init(kind: &str) -> Res<bool> {
     if Path::new(FILE).exists() {
         println!("{FILE} is already here.");
     } else {
-        let (run, ready) = match kind {
+        let (run, more) = match kind {
             "web" | "service" => (r#""bin/app", "--port", "{port}""#, r#", "ready": "/""#),
-            "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "window": true"#),
+            "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "resident": ["bin/app", "--background"], "window": true"#),
             _ => (r#""bin/app", "--help""#, ""),
         };
-        write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{ready}, \"maxMs\": {ms}, \"maxMb\": 50 }}\n  ]\n}}\n"))?;
+        let first = if more.contains("resident") { ",\n    { \"name\": \"the very first start\", \"run\": [\"bin/app\"], \"window\": true, \"maxMs\": 100, \"maxMb\": 50, \"over\": \"Windows needs about 50 ms for any new window\" }" } else { "" };
+        write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{more}, \"maxMs\": {ms}, \"maxMb\": 50 }}{first}\n  ]\n}}\n"))?;
         println!("Next: put this app's real command in {FILE}.");
     }
     Ok(true)

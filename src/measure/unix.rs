@@ -87,6 +87,7 @@ impl App {
     }
 
     pub fn shows(&self, _: &J, _: Instant) -> Result<Option<Instant>, String> { Err("only Windows can measure a window so far".into()) }
+    pub fn windows(&self) -> Vec<()> { Vec::new() }
     pub fn settle(&self) {}
     pub fn close(&self) -> Result<(), String> { Ok(()) }
 }
