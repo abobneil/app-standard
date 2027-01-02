@@ -27,9 +27,19 @@ Add the text of `templates/global.md` to the personal instructions of each agent
 Each [release](https://github.com/abobneil/app-standard/releases) holds the built file. Pin its checksum:
 
 ```sh
-curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.4.0/appcheck
-echo "940b361c9c447fa180dc436f4045420e066c396b0bb8b09d975a13ab4d8ffd8b  appcheck" | sha256sum --check && chmod +x appcheck
+curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.5.0/appcheck
+echo "4b6091e27e7a95a5fa494943da2609d51a4379ffcba7840721ba483aacc31cef  appcheck" | sha256sum --check && chmod +x appcheck
 ./appcheck --base origin/main
+```
+
+On Windows, in PowerShell:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+Invoke-WebRequest https://github.com/abobneil/app-standard/releases/download/v0.5.0/appcheck.exe -OutFile appcheck.exe
+if ((Get-FileHash appcheck.exe).Hash -ne 'c167b2ad2654a4f91e08c9fdc0bea1eb3e1632a855fbd85b0fe080de2268be12') { throw 'appcheck.exe is not the released file.' }
+.\appcheck.exe --base origin/main
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 ```
 
 The checkout needs the base commit, because `appcheck` compares the limits with it.
