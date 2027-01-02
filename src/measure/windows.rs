@@ -86,7 +86,8 @@ unsafe extern "system" {
 pub struct App { child: Child, job: Arc<OwnedHandle>, _done: Sender<()> }
 
 impl App {
-    pub fn start(words: &[String], env: &J) -> Result<App, String> {
+    /// It is ended after `limit`.
+    pub fn start(words: &[String], env: &J, limit: Duration) -> Result<App, String> {
         let failed = |e: std::io::Error| format!("cannot start {}: {e}", words[0]);
         let job = unsafe { CreateJobObjectW(null(), null()) };
         if job.is_null() { return Err(failed(std::io::Error::last_os_error())); }
@@ -104,7 +105,7 @@ impl App {
         // Ends one that never does. Also, a window that hangs while it is looked at holds this up until its app is gone.
         let (_done, over) = channel();
         let late = job.clone();
-        std::thread::spawn(move || if over.recv_timeout(GIVE_UP) == Err(RecvTimeoutError::Timeout) { unsafe { TerminateJobObject(late.as_raw_handle(), 1); } });
+        std::thread::spawn(move || if over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) { unsafe { TerminateJobObject(late.as_raw_handle(), 1); } });
         Ok(App { child, job, _done })
     }
 
@@ -389,7 +390,7 @@ mod tests {
             let env = crate::json::parse(&format!(r#"{{"WINDOW":"{how}"}}"#)).unwrap();
             let which = crate::json::parse(which).unwrap();
             let began = Instant::now();
-            let app = App::start(&words, &env).unwrap();
+            let app = App::start(&words, &env, GIVE_UP).unwrap();
             while began.elapsed() < Duration::from_secs(2) {
                 if let Some(t) = app.shows(&which, began).unwrap() { return Some(t - began); }
                 std::thread::sleep(Duration::from_millis(2));
@@ -403,10 +404,9 @@ mod tests {
         assert!(!ready("drawn", r#""Other""#));
         assert!(!ready("drawn", r#""Button""#));
         assert!(!ready("empty", "true"));
-        // Empty for 200 ms, then busy for 500, and only then something to see. At most 50 may be taken off, and Windows'
-        // timer may be a little early.
+        // Empty for 200 ms, then busy for 500, and only then something to see. Windows' timer may be a little early.
         let late = since("late", "true").unwrap();
-        assert!(late >= Duration::from_millis(630), "ready too early: {late:?}");
+        assert!(late >= Duration::from_millis(680), "ready too early: {late:?}");
         for how in ["stuck", "half"] {
             let began = Instant::now();
             assert!(!ready(how, "true"));

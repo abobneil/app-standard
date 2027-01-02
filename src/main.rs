@@ -27,6 +27,7 @@ appcheck.json:
   window: true when the app is ready once a window shows something and answers (Windows only). A text instead of true names
   the window by its title or class, or a part inside it by its class.
   resident: the command that leaves the app waiting in the background. Each start then only has to show its window.
+    Another check must measure the very first start.
   env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
 
@@ -81,6 +82,10 @@ fn load() -> Res<J> {
             return Err(format!("{FILE}: check {}: resident is a list of words, and needs window", c.get("name")));
         }
         if c.get("run").items().is_empty() || c.get("run").items().iter().any(|a| a.str().is_none()) { return Err(format!("{FILE}: check {} needs run, a list of words", c.get("name"))); }
+    }
+    let windows = || j.get("checks").items().iter().filter(|c| !c.get("window").none());
+    if windows().count() > 0 && windows().all(|c| !c.get("resident").none()) {
+        return Err(format!("{FILE}: a check with resident needs another one with window, for the very first start"));
     }
     for f in j.get("files").items() {
         if f.get("path").str().is_none() || f.get("maxMb").num().is_none_or(|n| n <= 0.0) { return Err(format!("{FILE}: each of files needs path and maxMb")); }

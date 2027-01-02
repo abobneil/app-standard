@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::Child;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::channel;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // The kernel's own account of a finished process: struct rusage, of which only ru_maxrss (KB) is read here.
 #[repr(C)]
@@ -42,7 +42,7 @@ fn watch_signals() {
 pub struct App(Child);
 
 impl App {
-    pub fn start(words: &[String], env: &J) -> Result<App, String> {
+    pub fn start(words: &[String], env: &J, _: Duration) -> Result<App, String> {
         watch_signals();
         let child = command_line(words, env).process_group(0).spawn().map_err(|e| format!("cannot start {}: {e}", words[0]))?;
         GROUP.store(child.id() as i32, Ordering::SeqCst);

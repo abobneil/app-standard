@@ -11,3 +11,4 @@ if [ "${1:-}" = test ]; then cargo test --locked --quiet && cargo clippy --locke
 cargo build --release --locked --quiet
 mkdir -p bin && install -m 755 "$work/$target/release/appcheck$exe" "bin/appcheck.new$exe" && mv -T "bin/appcheck.new$exe" "bin/appcheck$exe"
 echo "built bin/appcheck$exe"
+if [ -n "$exe" ]; then cargo build --release --locked --quiet --example instant-window && install -m 755 "$work/$target/release/examples/instant-window.exe" bin/; fi

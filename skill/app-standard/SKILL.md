@@ -31,10 +31,14 @@ Never raise a limit, drop a check or change what it measures. If a limit is trul
 ## Windows apps
 
 - Give a desktop app a check with `"window": "<title of its main window>"`, so it is measured until that window shows something and answers. `true` takes any window, and then a splash screen or the app's own error message counts too.
+- To reach 30 ms, wait in the background: `examples/instant-window/main.rs` in the app-standard repository is a whole app that does it, to copy. At sign-in it makes its window, draws it and keeps it cloaked (`DwmSetWindowAttribute` with `DWMWA_CLOAK`). A click starts a second copy that only says "show it" and ends. Closing the window cloaks it again. Cloak it, don't hide it: a hidden window takes about twice as long to come back.
+- Measure both. One check has `"resident": ["bin/app.exe", "--background"]`, the command that leaves the app waiting, and the 30 ms limit. Another has no `resident`, for the very first start, with its reason in `over`.
+- An app that waits all day costs memory all day. Say in the pull request how much, and give the user a way to quit it and to turn the start at sign-in off.
+- An existing app that is changed this way behaves differently: it starts at sign-in and stays after its window is closed. Ask the owner first.
 - If the real content comes later, such as a web page inside the window, or the app draws its own title bar, add a second check that names the part with the content by its window class. WPF's class names change with every start, so use titles there.
 - It needs a signed-in desktop. Fleet's Windows machines and GitHub's have one.
-- It starts the real app and ends it by force, up to 16 times for each check. Run it in a test machine, not where the owner's own copy and data are.
-- Know the machine's own floor before you judge a number. With nothing to do at all, a command takes about 10 ms on GitHub's Windows machine and 20 to 30 ms on Fleet's, and a window about 60 ms on both. When an app is over the standard's limit only because of that, say so in `over`.
+- It starts the real app and ends it by force, up to 34 times for each check. Run it in a test machine, not where the owner's own copy and data are.
+- Know the machine's own floor before you judge a number. With nothing to do at all, a command takes about 10 ms on GitHub's Windows machine and 20 to 30 ms on Fleet's, and a new window 50 to 60 ms on both. When an app is over the standard's limit only because of that, say so in `over`.
 - `selfContained` can't see inside a .NET single file. Publish with `IncludeNativeLibrariesForSelfExtract`, or it may still need DLLs beside it.
 - Memory on Windows is what all of the app's processes asked for together. Don't compare it with a number from Linux.
 
