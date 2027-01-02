@@ -28,8 +28,8 @@ Add the text of `templates/global.md` to the personal instructions of each agent
 Each [release](https://github.com/abobneil/app-standard/releases) holds the built file. Pin its checksum:
 
 ```sh
-curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.5.0/appcheck
-echo "4b6091e27e7a95a5fa494943da2609d51a4379ffcba7840721ba483aacc31cef  appcheck" | sha256sum --check && chmod +x appcheck
+curl -fsSLo appcheck https://github.com/abobneil/app-standard/releases/download/v0.6.0/appcheck
+echo "0b292450ec59aeff470dab08c76d0be4dffcdcbf4dbba2fc7614c8d1f037eefd  appcheck" | sha256sum --check && chmod +x appcheck
 ./appcheck --base origin/main
 ```
 
@@ -37,8 +37,8 @@ On Windows, in PowerShell:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-Invoke-WebRequest https://github.com/abobneil/app-standard/releases/download/v0.5.0/appcheck.exe -OutFile appcheck.exe
-if ((Get-FileHash appcheck.exe).Hash -ne 'c167b2ad2654a4f91e08c9fdc0bea1eb3e1632a855fbd85b0fe080de2268be12') { throw 'appcheck.exe is not the released file.' }
+Invoke-WebRequest https://github.com/abobneil/app-standard/releases/download/v0.6.0/appcheck.exe -OutFile appcheck.exe
+if ((Get-FileHash appcheck.exe).Hash -ne '9b5d21c293409a4d354cff49f75dff2f5b21612c4cd5b3eec7a0943e47ed305d') { throw 'appcheck.exe is not the released file.' }
 .\appcheck.exe --base origin/main
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 ```
