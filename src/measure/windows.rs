@@ -229,16 +229,17 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
 /// that there is something to see, and the time is when the screen first showed it like that. It is asked for later, as
 /// asking holds Windows up. Without a screen to follow, it is the time of the picture: late, and never too early.
 fn ready(top: Handle, part: Handle, began: Instant) -> Option<Instant> {
+    const LOOK: Duration = Duration::from_millis(50);
     screen::follow();
     let answer = || answers(top) && answers(part);
     if !answer() { return None; } // `drawn` waits for that thread
     let asked = Instant::now();
-    std::thread::sleep(Duration::from_millis(50));
+    std::thread::sleep(LOOK);
     if !drawn(top, part) { return None; }
     let got = Instant::now();
     if !answer() { return None; } // it may be busy again
-    std::thread::sleep(Duration::from_millis(30)); // until every picture so far is known here
-    Some(screen::same_since(&place(part)?, began, got).map_or(got, |t| t.max(asked)))
+    std::thread::sleep(LOOK); // what was drawn just now may not be on the screen yet
+    Some(screen::same_since(&place(part)?, began, Instant::now()).map_or(got, |t| t.max(asked)))
 }
 
 /// Where the inside of a window is on the screen, in real pixels.
