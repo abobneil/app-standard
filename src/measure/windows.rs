@@ -364,6 +364,7 @@ mod tests {
     #[ignore = "started by the test below"]
     fn window() {
         const VISIBLE: u32 = 0x10cf_0000;
+        let born = Instant::now();
         let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<_>>();
         let how = std::env::var("WINDOW").unwrap();
         let open = |class: &str, text: &str, style: u32, parent: Handle| unsafe { CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(), style, 20, 20, 300, 200, parent, null_mut(), null_mut(), null_mut()) };
@@ -377,7 +378,7 @@ mod tests {
         while unsafe { GetMessageW(&mut m, null_mut(), 0, 0) } > 0 {
             unsafe { DispatchMessageW(&m); }
             const TIMER: u32 = 0x113;
-            if how == "late" && m[1] as u32 == TIMER && !busy { busy = true; std::thread::sleep(Duration::from_millis(500)); button(); }
+            if how == "late" && m[1] as u32 == TIMER && !busy { busy = true; std::thread::sleep(Duration::from_millis(700).saturating_sub(born.elapsed())); button(); }
             if how == "stuck" { std::thread::sleep(Duration::from_secs(60)); }
         }
     }
@@ -404,9 +405,9 @@ mod tests {
         assert!(!ready("drawn", r#""Other""#));
         assert!(!ready("drawn", r#""Button""#));
         assert!(!ready("empty", "true"));
-        // Empty for 200 ms, then busy for 500, and only then something to see. Windows' timer may be a little early.
+        // Empty for 200 ms, then busy, and something to see only 700 ms after its start.
         let late = since("late", "true").unwrap();
-        assert!(late >= Duration::from_millis(680), "ready too early: {late:?}");
+        assert!(late >= Duration::from_millis(700), "ready too early: {late:?}");
         for how in ["stuck", "half"] {
             let began = Instant::now();
             assert!(!ready(how, "true"));

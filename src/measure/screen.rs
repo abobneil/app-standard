@@ -138,8 +138,9 @@ impl Screen {
     }
 }
 
-/// Since when `place` has looked as it did at `until`, seen from `from` on. What counts is what stands out from its most
-/// common color, and nine tenths of that, so that a blinking cursor or a clock doesn't matter.
+/// Since when `place` has looked as it did at `until`, seen from `from` on. Nine tenths of it must be
+/// the same, so that a blinking cursor or a clock doesn't matter, and also nine tenths of what stands out from its most
+/// common color, so that a few words on an empty page do.
 pub fn same_since(place: &Rect, from: Instant, until: Instant) -> Option<Instant> {
     let kept = PICTURES.lock().unwrap();
     let mut back = kept.iter().rev().skip_while(|p| p.shown > until).take_while(|p| p.shown >= from);
@@ -151,9 +152,10 @@ pub fn same_since(place: &Rect, from: Instant, until: Instant) -> Option<Instant
     let mut colors: Vec<u32> = all.iter().map(|p| last.pixels[*p]).collect();
     colors.sort_unstable();
     let ground = colors.chunk_by(|a, b| a == b).max_by_key(|c| c.len())?[0];
-    let content: Vec<usize> = all.into_iter().filter(|p| last.pixels[*p] != ground).collect();
+    let content: Vec<usize> = all.iter().copied().filter(|p| last.pixels[*p] != ground).collect();
     if content.is_empty() { return None; }
-    let same = |p: &&Picture| p.pixels.len() == last.pixels.len() && content.iter().filter(|i| p.pixels[**i] == last.pixels[**i]).count() * 10 >= content.len() * 9;
+    let most = |p: &Picture, of: &[usize]| of.iter().filter(|i| p.pixels[**i] == last.pixels[**i]).count() * 10 >= of.len() * 9;
+    let same = |p: &&Picture| p.pixels.len() == last.pixels.len() && most(p, &content) && most(p, &all);
     Some(back.take_while(same).last().unwrap_or(last).shown)
 }
 

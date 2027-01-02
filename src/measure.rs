@@ -17,6 +17,7 @@ const LAUNCHES: usize = 20;
 const SLOW_LAUNCHES: usize = 5;
 /// How long an app that waits in the background needs to show its window depends on luck: a click just before the screen's
 /// next picture is seen up to 17 ms sooner than one just after it. So it is started more often, and the middle one counts.
+/// The starts are spread evenly over those 17 ms: closing a window keeps step with the screen, and so would they.
 const REVEALS: usize = 11;
 /// A busy machine can spoil a round, and a slow app can't get lucky in one: the best round counts.
 const ROUNDS: usize = 3;
@@ -50,9 +51,9 @@ pub fn check(c: &J) -> Result<Measured, String> {
     let mut best = Measured { ms: f64::INFINITY, mb: 0.0 };
     for _ in 0..ROUNDS {
         let mut all = Vec::new();
-        for _ in 0..launches {
+        for i in 0..launches {
             // Windows is still busy with the window that just closed. A click comes at a quiet moment.
-            if window.truthy() { std::thread::sleep(Duration::from_millis(300)); }
+            if window.truthy() { std::thread::sleep(Duration::from_micros(300_000 + i as u64 * 16_667 / launches as u64)); }
             let m = once().map_err(fail)?;
             all.push(m.ms);
             best.mb = best.mb.max(m.mb);
