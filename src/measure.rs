@@ -1,4 +1,4 @@
-//! Starts an app again and again, and takes the 95th percentile of the time and the most memory it held.
+//! Starts an app again and again, and takes the time that counts of all its starts and the most memory it held.
 use crate::json::J;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -15,41 +15,60 @@ pub use system::self_contained;
 const LAUNCHES: usize = 20;
 /// A server or a window starts slower, so it is started fewer times.
 const SLOW_LAUNCHES: usize = 5;
+/// How long an app that waits in the background needs to show its window depends on luck: a click just before the screen's
+/// next picture is seen up to 17 ms sooner than one just after it. So it is started more often, and the middle one counts, or half
+/// of what nine in ten keep to, if that is more: an app that is often much slower doesn't pass.
+/// The starts are spread evenly over those 17 ms: closing a window keeps step with the screen, and so would they.
+const REVEALS: usize = 21;
 /// A busy machine can spoil a round, and a slow app can't get lucky in one: the best round counts.
 const ROUNDS: usize = 3;
 const GIVE_UP: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+const NO_WINDOW: &str = "no window on the screen with something in it";
 
 pub struct Measured { pub ms: f64, pub mb: f64 }
 
 pub fn check(c: &J) -> Result<Measured, String> {
     let name = c.get("name");
-    let words: Vec<String> = c.get("run").items().iter().map(J::to_string).collect();
+    let list = |key: &str| c.get(key).items().iter().map(J::to_string).collect::<Vec<String>>();
+    let (words, resident) = (list("run"), list("resident"));
     let max = c.get("maxMs").num().unwrap_or(0.0);
     let (ready, window) = (c.get("ready").str(), c.get("window"));
-    let once = || match ready {
+    if cfg!(unix) && window.truthy() { return Err(format!("{name}: only Windows can measure a window so far")); }
+    let fail = |e: String| format!("{name}: {e}");
+    let mut waiting = if resident.is_empty() { None } else { Some(App::start(&resident, c.get("env"), GIVE_UP * 20).map_err(fail)?) };
+    if let Some(app) = &waiting { app.settle(); }
+    let mut once = || match ready {
+        _ if waiting.is_some() => reveal(waiting.as_mut().unwrap(), &words, c.get("env"), window),
         Some(path) => server(&words, c.get("env"), path),
-        None if window.truthy() => until(&words, c.get("env"), "no window on the screen with something in it", |app| app.shows(window)),
+        None if window.truthy() => until(&words, c.get("env"), NO_WINDOW, |app, began| app.shows(window, began)),
         None => command(&words, c.get("env"), c.get("exit").num().unwrap_or(0.0) as i32),
     };
-    let fail = |e: String| format!("{name}: {e}");
+    let launches = match (ready.is_some() || window.truthy(), resident.is_empty()) {
+        (false, _) => LAUNCHES,
+        (true, true) => SLOW_LAUNCHES,
+        (true, false) => REVEALS,
+    };
     once().map_err(fail)?; // the first start fills the disk cache
     let mut best = Measured { ms: f64::INFINITY, mb: 0.0 };
     for _ in 0..ROUNDS {
         let mut all = Vec::new();
-        for _ in 0..if ready.is_some() || window.truthy() { SLOW_LAUNCHES } else { LAUNCHES } {
+        for i in 0..launches {
+            // Windows is still busy with the window that just closed. A click comes at a quiet moment.
+            if window.truthy() { std::thread::sleep(Duration::from_micros(300_000 + i as u64 * 16_667 / launches as u64)); }
             let m = once().map_err(fail)?;
             all.push(m.ms);
             best.mb = best.mb.max(m.mb);
         }
-        best.ms = best.ms.min(percentile(&mut all));
+        best.ms = best.ms.min(if resident.is_empty() { percentile(&mut all, 95) } else { percentile(&mut all, 50).max(percentile(&mut all, 90) / 2.0) });
         if best.ms <= max { break; }
     }
     Ok(best)
 }
 
-fn percentile(all: &mut [f64]) -> f64 {
+fn percentile(all: &mut [f64], percent: usize) -> f64 {
     all.sort_by(f64::total_cmp);
-    all[(all.len() * 95).div_ceil(100) - 1]
+    all[(all.len() * percent).div_ceil(100) - 1]
 }
 
 fn command_line(words: &[String], env: &J) -> Command {
@@ -61,7 +80,7 @@ fn command_line(words: &[String], env: &J) -> Command {
 
 fn command(words: &[String], env: &J, want: i32) -> Result<Measured, String> {
     let began = Instant::now();
-    match App::start(words, env)?.finish(began)? {
+    match App::start(words, env, GIVE_UP)?.finish(began)? {
         None => Err(format!("{} did not end within {} s", words.join(" "), GIVE_UP.as_secs())),
         Some((_, code)) if code != want => Err(format!("{} ended with {code}, not {want}", words.join(" "))),
         Some((m, _)) => Ok(m),
@@ -71,15 +90,31 @@ fn command(words: &[String], env: &J, want: i32) -> Result<Measured, String> {
 fn server(words: &[String], env: &J, path: &str) -> Result<Measured, String> {
     let port = TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
     let words: Vec<_> = words.iter().map(|w| w.replace("{port}", &port.to_string())).collect();
-    until(&words, env, &format!("no answer on port {port}"), |_| Ok(answers(port, path).then(Instant::now)))
+    until(&words, env, &format!("no answer on port {port}"), |_, _| Ok(answers(port, path).then(Instant::now)))
+}
+
+/// A start of an app that already waits in the background: `app` shows its window, and closing that leaves `app` running.
+fn reveal(app: &mut App, words: &[String], env: &J, window: &J) -> Result<Measured, String> {
+    if !app.windows().is_empty() { return Err("its window is on the screen before the click".into()); }
+    let began = Instant::now();
+    let _start = App::start(words, env, GIVE_UP)?;
+    loop {
+        if let Some(since) = app.shows(window, began)? {
+            app.close()?;
+            return Ok(Measured { ms: (since - began).as_secs_f64() * 1000.0, mb: app.mb() });
+        }
+        if let Some(how) = app.ended() { return Err(format!("the app in the background ended ({how})")); }
+        if began.elapsed() > GIVE_UP { return Err(format!("{NO_WINDOW} within {} s", GIVE_UP.as_secs())); }
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 /// Starts an app that keeps running, and ends it when it is ready.
-fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App) -> Result<Option<Instant>, String>) -> Result<Measured, String> {
+fn until(words: &[String], env: &J, missing: &str, ready: impl Fn(&App, Instant) -> Result<Option<Instant>, String>) -> Result<Measured, String> {
     let began = Instant::now();
-    let mut app = App::start(words, env)?;
+    let mut app = App::start(words, env, GIVE_UP)?;
     loop {
-        if let Some(since) = ready(&app)? { return Ok(Measured { ms: (since - began).as_secs_f64() * 1000.0, mb: app.mb() }); }
+        if let Some(since) = ready(&app, began)? { return Ok(Measured { ms: (since - began).as_secs_f64() * 1000.0, mb: app.mb() }); }
         if began.elapsed() > GIVE_UP { return Err(format!("{missing} within {} s", GIVE_UP.as_secs())); }
         if let Some(how) = app.ended() { return Err(format!("it ended before it was ready ({how})")); }
         std::thread::sleep(Duration::from_millis(2));
@@ -178,9 +213,10 @@ mod tests {
     }
 
     #[test]
-    fn the_95th_percentile_of_20_is_the_19th() {
-        assert_eq!(percentile(&mut (1..=20).rev().map(f64::from).collect::<Vec<_>>()), 19.0);
-        assert_eq!(percentile(&mut [1.0, 5.0, 2.0]), 5.0);
+    fn the_95th_percentile_of_20_is_the_19th_and_the_50th_is_the_middle() {
+        assert_eq!(percentile(&mut (1..=20).rev().map(f64::from).collect::<Vec<_>>(), 95), 19.0);
+        assert_eq!(percentile(&mut [1.0, 5.0, 2.0], 95), 5.0);
+        assert_eq!(percentile(&mut [1.0, 5.0, 2.0], 50), 2.0);
     }
 
     #[test]

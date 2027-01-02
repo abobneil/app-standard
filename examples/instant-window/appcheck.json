@@ -1,0 +1,22 @@
+{
+  "kind": "desktop",
+  "checks": [
+    {
+      "name": "a click while it waits",
+      "run": ["../../bin/instant-window"],
+      "resident": ["../../bin/instant-window", "--background"],
+      "window": "Instant window",
+      "maxMs": 30,
+      "maxMb": 5
+    },
+    {
+      "name": "the very first start",
+      "run": ["../../bin/instant-window"],
+      "window": "Instant window",
+      "maxMs": 150,
+      "maxMb": 5,
+      "over": "Windows needs 50 ms or more to make and show any new window, and test machines without a graphics card up to 100"
+    }
+  ],
+  "files": [{ "path": "../../bin/instant-window", "maxMb": 1, "selfContained": true }]
+}

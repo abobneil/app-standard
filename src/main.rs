@@ -26,6 +26,8 @@ appcheck.json:
    \"files\": [{\"path\": \"bin/app\", \"maxMb\": 5, \"selfContained\": true}]}
   window: true when the app is ready once a window shows something and answers (Windows only). A text instead of true names
   the window by its title or class, or a part inside it by its class.
+  resident: with window, the command that leaves the app waiting in the background. Each start then only has to show its window.
+    Another check must measure the very first start.
   env: variables to set, {\"NAME\": \"value\"}. exit: the code a passing command ends with (default 0). over: why a limit is above the standard's.
 ";
 
@@ -76,7 +78,14 @@ fn load() -> Res<J> {
         if !window.none() && (*window != J::Bool(true) && window.str().is_none_or(str::is_empty) || !c.get("ready").none()) {
             return Err(format!("{FILE}: check {}: window is true or a text, and not together with ready", c.get("name")));
         }
+        if !c.get("resident").none() && (c.get("resident").items().is_empty() || window.none()) {
+            return Err(format!("{FILE}: check {}: resident is a list of words, and needs window", c.get("name")));
+        }
         if c.get("run").items().is_empty() || c.get("run").items().iter().any(|a| a.str().is_none()) { return Err(format!("{FILE}: check {} needs run, a list of words", c.get("name"))); }
+    }
+    let windows = || j.get("checks").items().iter().filter(|c| !c.get("window").none());
+    if windows().count() > 0 && windows().all(|c| !c.get("resident").none()) {
+        return Err(format!("{FILE}: a check with resident needs another one with window, for the very first start"));
     }
     for f in j.get("files").items() {
         if f.get("path").str().is_none() || f.get("maxMb").num().is_none_or(|n| n <= 0.0) { return Err(format!("{FILE}: each of files needs path and maxMb")); }
@@ -156,7 +165,7 @@ fn loosened(j: &J, base: Option<&str>) -> Res<Vec<String>> {
 fn looser(before: &J, now: &J) -> Vec<String> {
     let mut bad = Vec::new();
     if before.get("kind") != now.get("kind") { bad.push("kind changed".into()); }
-    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready", "window"][..]), ("files", "path", &["selfContained"][..])] {
+    for (list, id, same) in [("checks", "name", &["run", "env", "exit", "ready", "window", "resident"][..]), ("files", "path", &["selfContained"][..])] {
         for b in before.get(list).items() {
             let what = b.get(id);
             let Some(n) = now.get(list).items().iter().find(|n| n.get(id) == what) else { bad.push(format!("{what} was removed")); continue };
@@ -236,12 +245,13 @@ fn init(kind: &str) -> Res<bool> {
     if Path::new(FILE).exists() {
         println!("{FILE} is already here.");
     } else {
-        let (run, ready) = match kind {
+        let (run, more) = match kind {
             "web" | "service" => (r#""bin/app", "--port", "{port}""#, r#", "ready": "/""#),
-            "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "window": true"#),
+            "desktop" if cfg!(windows) => (r#""bin/app""#, r#", "resident": ["bin/app", "--background"], "window": true"#),
             _ => (r#""bin/app", "--help""#, ""),
         };
-        write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{ready}, \"maxMs\": {ms}, \"maxMb\": 50 }}\n  ]\n}}\n"))?;
+        let first = if more.contains("resident") { ",\n    { \"name\": \"the very first start\", \"run\": [\"bin/app\"], \"window\": true, \"maxMs\": 150, \"maxMb\": 50, \"over\": \"Windows needs 50 ms or more for any new window\" }" } else { "" };
+        write(FILE, &format!("{{\n  \"kind\": \"{kind}\",\n  \"checks\": [\n    {{ \"name\": \"start\", \"run\": [{run}]{more}, \"maxMs\": {ms}, \"maxMb\": 50 }}{first}\n  ]\n}}\n"))?;
         println!("Next: put this app's real command in {FILE}.");
     }
     Ok(true)
