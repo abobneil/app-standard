@@ -50,7 +50,6 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn GetWindowDpiAwarenessContext(window: Handle) -> Handle;
     fn SetThreadDpiAwarenessContext(context: Handle) -> Handle;
-    fn WaitForInputIdle(process: Handle, ms: u32) -> u32;
     fn MonitorFromWindow(window: Handle, otherwise: u32) -> Handle;
     fn EnumWindows(each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
     fn EnumChildWindows(parent: Handle, each: extern "system" fn(Handle, *mut c_void) -> i32, list: *mut c_void) -> i32;
@@ -97,7 +96,7 @@ impl App {
             return Err(failed(e));
         }
         unsafe { NtResumeProcess(child.as_raw_handle()); }
-        // A window that stops answering while it is looked at holds up the one who looks, until its app is gone.
+        // Ends one that never does. Also, a window that hangs while it is looked at holds this up until its app is gone.
         let (_done, over) = channel();
         let late = job.clone();
         std::thread::spawn(move || if over.recv_timeout(GIVE_UP) == Err(RecvTimeoutError::Timeout) { unsafe { TerminateJobObject(late.as_raw_handle(), 1); } });
@@ -106,10 +105,10 @@ impl App {
 
     /// Waits for it to end: what it took, and the code it ended with. None when it didn't end in time.
     pub fn finish(mut self, began: Instant) -> Result<Option<(Measured, i32)>, String> {
-        let late = unsafe { WaitForSingleObject(self.child.as_raw_handle(), GIVE_UP.as_millis() as u32) } != 0;
-        let ms = began.elapsed().as_secs_f64() * 1000.0;
-        if late { return Ok(None); }
         let code = self.child.wait().map_err(|e| e.to_string())?.code().unwrap_or(0);
+        let took = began.elapsed();
+        if took >= GIVE_UP { return Ok(None); } // ended by the thread that `start` left waiting
+        let ms = took.as_secs_f64() * 1000.0;
         Ok(Some((Measured { ms, mb: self.mb() }, code)))
     }
 
@@ -150,18 +149,17 @@ impl Drop for App {
     /// Comes back when all of it is gone, so that the next start finds no file or profile still in use. The job counts a
     /// process as gone while it is still closing its files, so the processes themselves are waited for.
     fn drop(&mut self) {
-        let all: Vec<_> = self.processes().into_iter().filter_map(|id| open(WAIT, id)).collect();
+        let all: Vec<_> = self.processes().into_iter().filter_map(open).collect();
         unsafe { TerminateJobObject(self.job.as_raw_handle(), 1); }
         let began = Instant::now();
         for p in all { unsafe { WaitForSingleObject(p.as_raw_handle(), Duration::from_secs(5).saturating_sub(began.elapsed()).as_millis() as u32); } }
     }
 }
 
-const WAIT: u32 = 0x10_0000;
-const ASK: u32 = 0x400;
-
-fn open(rights: u32, process: usize) -> Option<OwnedHandle> {
-    let p = unsafe { OpenProcess(rights, 0, process as u32) };
+/// A process to wait for.
+fn open(process: usize) -> Option<OwnedHandle> {
+    const WAIT: u32 = 0x10_0000;
+    let p = unsafe { OpenProcess(WAIT, 0, process as u32) };
     (!p.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(p) })
 }
 
@@ -199,17 +197,15 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
     String::from_utf16_lossy(&t[..n.max(0) as usize])
 }
 
-/// Windows hands over a picture only one to three frames after it is asked for, and that wait isn't the app's. So an app
-/// that has done all it had to do is ready from then on, if the picture shows something. A busy one is ready with the picture.
+/// Since when it is ready. Windows hands over a picture only one to three frames after it is asked for, and that wait
+/// isn't the app's. A second picture tells how long it is now. What is left is right to about one such wait.
 fn ready(top: Handle, part: Handle) -> Option<Instant> {
     if !answers(top) || !answers(part) { return None; } // `drawn` waits for that thread
-    let idle = idle(top).then(Instant::now);
-    drawn(top, part).then(|| idle.unwrap_or_else(Instant::now))
-}
-
-/// Its app has drawn what it had to draw, and waits for a key or a click.
-fn idle(window: Handle) -> bool {
-    open(ASK | WAIT, owner(window)).is_some_and(|p| unsafe { WaitForInputIdle(p.as_raw_handle(), 50) == 0 })
+    let asked = Instant::now();
+    if !drawn(top, part) { return None; }
+    let got = Instant::now();
+    drawn(top, part);
+    Some(got.checked_sub(got.elapsed()).map_or(got, |t| t.max(asked)))
 }
 
 /// Its thread takes messages, so a click or a key gets an answer.
@@ -309,6 +305,7 @@ mod tests {
         fn CreateWindowExW(more: u32, class: *const u16, text: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: Handle, menu: Handle, app: Handle, data: Handle) -> Handle;
         fn GetMessageW(message: *mut [usize; 6], window: Handle, first: u32, last: u32) -> i32;
         fn DispatchMessageW(message: *const [usize; 6]) -> isize;
+        fn SetTimer(window: Handle, id: usize, ms: u32, call: Handle) -> usize;
         fn DefWindowProcW(window: Handle, message: u32, w: usize, l: isize) -> isize;
         fn SetWindowLongPtrW(window: Handle, what: i32, value: isize) -> isize;
     }
@@ -330,11 +327,15 @@ mod tests {
         let open = |class: &str, text: &str, style: u32, parent: Handle| unsafe { CreateWindowExW(0, wide(class).as_ptr(), wide(text).as_ptr(), style, 20, 20, 300, 200, parent, null_mut(), null_mut(), null_mut()) };
         let top = open("STATIC", if how == "drawn" { "Ready" } else { "" }, VISIBLE, null_mut());
         assert!(!top.is_null());
-        if how == "part" { open("BUTTON", "Go", 0x5000_0000, top); }
+        let button = || open("BUTTON", "Go", 0x5000_0000, top);
+        if how == "part" { button(); }
+        if how == "late" { unsafe { SetTimer(top, 1, 200, null_mut()); } }
         if how == "half" { unsafe { SetWindowLongPtrW(top, -4, half as *const () as isize); } }
         let mut m = [0; 6];
         while unsafe { GetMessageW(&mut m, null_mut(), 0, 0) } > 0 {
             unsafe { DispatchMessageW(&m); }
+            const TIMER: u32 = 0x113;
+            if how == "late" && m[1] as u32 == TIMER { std::thread::sleep(Duration::from_millis(500)); button(); }
             if how == "stuck" { std::thread::sleep(Duration::from_secs(60)); }
         }
     }
@@ -343,23 +344,27 @@ mod tests {
     fn a_window_counts_when_it_shows_something_and_answers() {
         let me = std::env::current_exe().unwrap().to_string_lossy().into_owned();
         let words: Vec<String> = [&me, "--exact", "measure::system::tests::window", "--ignored"].map(String::from).into();
-        let ready = |how: &str, which: &str| {
+        let since = |how: &str, which: &str| {
             let env = crate::json::parse(&format!(r#"{{"WINDOW":"{how}"}}"#)).unwrap();
             let which = crate::json::parse(which).unwrap();
-            let app = App::start(&words, &env).unwrap();
             let began = Instant::now();
+            let app = App::start(&words, &env).unwrap();
             while began.elapsed() < Duration::from_secs(2) {
-                if app.shows(&which).unwrap().is_some() { return true; }
+                if let Some(t) = app.shows(&which).unwrap() { return Some(t - began); }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            false
+            None
         };
+        let ready = |how: &str, which: &str| since(how, which).is_some();
         assert!(ready("drawn", "true"));
         assert!(ready("drawn", r#""Ready""#));
         assert!(ready("part", r#""Button""#));
         assert!(!ready("drawn", r#""Other""#));
         assert!(!ready("drawn", r#""Button""#));
         assert!(!ready("empty", "true"));
+        // Empty and idle first, then busy, and only then something to see.
+        let late = since("late", "true").unwrap();
+        assert!(late >= Duration::from_millis(650), "ready too early: {late:?}");
         for how in ["stuck", "half"] {
             let began = Instant::now();
             assert!(!ready(how, "true"));
