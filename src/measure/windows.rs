@@ -198,14 +198,16 @@ fn text(window: Handle, read: unsafe extern "system" fn(Handle, *mut u16, i32) -
 }
 
 /// Since when it is ready. Windows hands over a picture only one to three frames after it is asked for, and that wait
-/// isn't the app's. A second picture tells how long it is now. What is left is right to about one such wait.
+/// isn't the app's. A second picture tells how long it is now. It may also wait for an app that is busy again, so no more
+/// than three frames are taken off, and the time is never more than that too early.
 fn ready(top: Handle, part: Handle) -> Option<Instant> {
     if !answers(top) || !answers(part) { return None; } // `drawn` waits for that thread
+    const FRAMES: Duration = Duration::from_millis(50);
     let asked = Instant::now();
     if !drawn(top, part) { return None; }
     let got = Instant::now();
     drawn(top, part);
-    Some(got.checked_sub(got.elapsed()).map_or(got, |t| t.max(asked)))
+    Some(got.checked_sub(got.elapsed().min(FRAMES)).map_or(got, |t| t.max(asked)))
 }
 
 /// Its thread takes messages, so a click or a key gets an answer.
@@ -362,9 +364,10 @@ mod tests {
         assert!(!ready("drawn", r#""Other""#));
         assert!(!ready("drawn", r#""Button""#));
         assert!(!ready("empty", "true"));
-        // Empty and idle first, then busy, and only then something to see.
+        // Empty for 200 ms, then busy for 500, and only then something to see. At most 50 may be taken off, and Windows'
+        // timer may be a little early.
         let late = since("late", "true").unwrap();
-        assert!(late >= Duration::from_millis(650), "ready too early: {late:?}");
+        assert!(late >= Duration::from_millis(630), "ready too early: {late:?}");
         for how in ["stuck", "half"] {
             let began = Instant::now();
             assert!(!ready(how, "true"));
